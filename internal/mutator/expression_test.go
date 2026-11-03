@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package mutator
 
 import (
@@ -324,5 +338,54 @@ func main() { x := true ^ false }`,
 			}
 			assertMutation(t, m, tt.src, tt.expected)
 		})
+	}
+}
+
+func TestChainedBinaryExpressions_DistinctOpPos(t *testing.T) {
+	src := `package main
+
+func check(a, b, c bool, x, y, z int) bool {
+	if a && b && c {
+		return (x + y + z) > 0
+	}
+	return false
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "chained.go", src, 0)
+	if err != nil {
+		t.Fatalf("ParseFile failed: %v", err)
+	}
+
+	boolMut := &BooleanMutator{}
+	arithMut := &ArithmeticMutator{}
+
+	var boolMuts, arithMuts []Mutation
+	ast.Inspect(file, func(n ast.Node) bool {
+		boolMuts = append(boolMuts, boolMut.Check(n)...)
+		arithMuts = append(arithMuts, arithMut.Check(n)...)
+		return true
+	})
+
+	if len(boolMuts) != 2 {
+		t.Fatalf("expected 2 boolean mutations for 'a && b && c', got %d", len(boolMuts))
+	}
+	if boolMuts[0].Pos == boolMuts[1].Pos {
+		t.Errorf("chained boolean mutations share identical Pos (%d); expected distinct OpPos", boolMuts[0].Pos)
+	}
+	if boolMuts[0].ID == boolMuts[1].ID {
+		t.Errorf("chained boolean mutations share identical ID (%q); expected distinct IDs", boolMuts[0].ID)
+	}
+	col0 := fset.Position(boolMuts[0].Pos).Column
+	col1 := fset.Position(boolMuts[1].Pos).Column
+	if col0 == col1 {
+		t.Errorf("chained boolean mutations share identical column (%d); expected distinct operator columns", col0)
+	}
+
+	if len(arithMuts) != 2 {
+		t.Fatalf("expected 2 arithmetic mutations for 'x + y + z', got %d", len(arithMuts))
+	}
+	if arithMuts[0].Pos == arithMuts[1].Pos || arithMuts[0].ID == arithMuts[1].ID {
+		t.Errorf("chained arithmetic mutations collided: %+v vs %+v", arithMuts[0], arithMuts[1])
 	}
 }

@@ -194,7 +194,9 @@ Stores individual mutation records:
 CREATE TABLE IF NOT EXISTS selene (
     id TEXT PRIMARY KEY,
     mutator TEXT NOT NULL,
+    package TEXT NOT NULL DEFAULT '',
     file TEXT NOT NULL,
+    function_name TEXT NOT NULL DEFAULT '',
     line INTEGER NOT NULL,
     col INTEGER NOT NULL,
     status TEXT NOT NULL,       -- 'killed', 'survived', 'uncovered', 'timeout', 'excluded'
@@ -206,18 +208,30 @@ CREATE TABLE IF NOT EXISTS selene (
 Aggregates test effectiveness and catches:
 ```sql
 CREATE TABLE IF NOT EXISTS selene_tests (
-    test_name TEXT PRIMARY KEY,
+    test_name TEXT NOT NULL,
     package TEXT NOT NULL,
-    status TEXT NOT NULL,       -- 'good', 'zero_kills'
+    status TEXT NOT NULL,       -- 'good', 'zero_kills', 'not_run'
     mutations_killed INTEGER NOT NULL,
-    killed_mutant_ids TEXT      -- Comma-separated mutation IDs
+    killed_mutant_ids TEXT,     -- Comma-separated mutation IDs
+    PRIMARY KEY (package, test_name)
+);
+```
+
+#### Table `selene_kills`
+Stores normalized `(mutant_id, package, test_name)` join rows for relational queries:
+```sql
+CREATE TABLE IF NOT EXISTS selene_kills (
+    mutant_id TEXT NOT NULL,
+    package TEXT NOT NULL,
+    test_name TEXT NOT NULL,
+    PRIMARY KEY (mutant_id, package, test_name)
 );
 ```
 
 #### Diagnostic Views
 * `selene_survived`: Surviving mutations requiring test improvements.
   ```sql
-  SELECT id, mutator, file, line, col FROM selene_survived;
+  SELECT id, mutator, package, file, function_name, line, col FROM selene_survived;
   ```
 * `selene_zero_kill_tests`: Tests that executed but caught 0 mutations in the current run.
   ```sql
@@ -225,7 +239,7 @@ CREATE TABLE IF NOT EXISTS selene_tests (
   ```
 * `selene_excluded`: Mutations pruned for host safety (e.g. destructive calls).
   ```sql
-  SELECT id, mutator, file, line, col, reason FROM selene_excluded;
+  SELECT id, mutator, package, file, function_name, line, col, reason FROM selene_excluded;
   ```
 * `selene_summary`: High-level aggregated statistics.
   ```sql
@@ -335,3 +349,9 @@ $ selene -json ./...
 ## 🦇 Why Selene?
 
 Selene is the [oldest known human mutant](https://en.wikipedia.org/wiki/Selene_(comics)) in Marvel comics. It is also the name of the greatest vampire protagonist in cinematic history.
+
+---
+
+## Disclaimer
+
+This is not an officially supported Google product.

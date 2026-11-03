@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package main
 
 import (
@@ -103,24 +117,27 @@ func main() {
 		log.Fatalf("error running mutations: %s", err)
 	}
 
-	// Discover tests from resolved target packages and executed test events
-	var discoveredTests []string
-	if !report.TimeboxExpired {
-		targets, _, err := runner.ResolveTargets(patterns)
-		if err == nil {
-			for _, target := range targets {
-				tests, err := runner.DiscoverTests(target.Dir)
-				if err == nil {
-					discoveredTests = append(discoveredTests, tests...)
+	var stats runner.TestStats
+	if report.Stats != nil {
+		stats = *report.Stats
+	} else {
+		var discoveredTests []string
+		if !report.TimeboxExpired {
+			targets, _, err := runner.ResolveTargets(patterns)
+			if err == nil {
+				for _, target := range targets {
+					tests, err := runner.DiscoverTests(target.Dir)
+					if err == nil {
+						discoveredTests = append(discoveredTests, tests...)
+					}
 				}
 			}
 		}
+		for t := range report.ExecutedTests {
+			discoveredTests = append(discoveredTests, t)
+		}
+		stats = runner.CalculateTestStats(discoveredTests, report.TestKills)
 	}
-	for t := range report.ExecutedTests {
-		discoveredTests = append(discoveredTests, t)
-	}
-
-	stats := runner.CalculateTestStats(discoveredTests, report.TestKills)
 
 	if jsonOut {
 		data, err := runner.FormatJSONReport(report, stats, verbose)

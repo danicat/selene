@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package runner
 
 import (
@@ -254,6 +268,82 @@ func TestCalculateTestStats(t *testing.T) {
 		expectedScore := (1.0 / 3.0) * 100.0
 		if math.Abs(stats.TestQualityScore-expectedScore) > 0.001 {
 			t.Errorf("expected TestQualityScore %f, got %f", expectedScore, stats.TestQualityScore)
+		}
+	})
+
+	t.Run("subtest leaf scoring when parent also appears in rawKills (Bug S4 regression)", func(t *testing.T) {
+		discoveredTests := []string{
+			"TestMutator",
+			"TestMutator/Sub1",
+			"TestMutator/Sub2",
+		}
+		// go test -json emits Action="fail" for both the failing subtest and its parent
+		rawKills := map[string][]string{
+			"TestMutator":      {"mut1"},
+			"TestMutator/Sub1": {"mut1"},
+		}
+		stats := CalculateTestStats(discoveredTests, rawKills)
+
+		if stats.TotalTests != 2 {
+			t.Errorf("expected TotalTests 2, got %d", stats.TotalTests)
+		}
+		if !reflect.DeepEqual(stats.GoodTests, []string{"TestMutator/Sub1"}) {
+			t.Errorf("expected GoodTests [TestMutator/Sub1], got %v", stats.GoodTests)
+		}
+		if !reflect.DeepEqual(stats.ZeroKillTests, []string{"TestMutator/Sub2"}) {
+			t.Errorf("expected ZeroKillTests [TestMutator/Sub2], got %v", stats.ZeroKillTests)
+		}
+	})
+
+	t.Run("package-scoped container pruning and not_run status (Bugs S1, S2, S3, S4)", func(t *testing.T) {
+		discovered := []PackageTest{
+			{Package: "example.com/fog", TestName: "TestRegister"},
+			{Package: "example.com/fog", TestName: "TestRegister/valid"},
+			{Package: "example.com/fog", TestName: "TestRegister/empty_ zero_kill"},
+			{Package: "example.com/seo", TestName: "TestRegister"},
+			{Package: "example.com/vale", TestName: "TestRegister"},
+		}
+		executed := map[PackageTest]bool{
+			{Package: "example.com/fog", TestName: "TestRegister"}:                  true,
+			{Package: "example.com/fog", TestName: "TestRegister/valid"}:            true,
+			{Package: "example.com/fog", TestName: "TestRegister/empty_ zero_kill"}: true,
+			{Package: "example.com/seo", TestName: "TestRegister"}:                  true,
+			// vale's TestRegister never ran against any mutant
+		}
+		rawKills := map[PackageTest][]string{
+			{Package: "example.com/fog", TestName: "TestRegister/valid"}: {"mut1"},
+		}
+
+		records, stats := BuildTestRecords(discovered, executed, rawKills)
+
+		// Leaf tests:
+		// 1. fog: TestRegister/valid (good)
+		// 2. fog: TestRegister/empty_ zero_kill (zero_kills)
+		// 3. seo: TestRegister (zero_kills - NOT pruned by fog's TestRegister/*!)
+		// 4. vale: TestRegister (not_run - NOT pruned by fog's TestRegister/*!)
+		if len(records) != 4 {
+			t.Fatalf("expected 4 leaf TestRecords across packages, got %d: %+v", len(records), records)
+		}
+		if stats.TotalTests != 4 {
+			t.Errorf("expected TotalTests 4, got %d", stats.TotalTests)
+		}
+
+		byKey := make(map[PackageTest]TestRecord)
+		for _, r := range records {
+			byKey[PackageTest{Package: r.Package, TestName: r.TestName}] = r
+		}
+
+		if r, ok := byKey[PackageTest{Package: "example.com/fog", TestName: "TestRegister/valid"}]; !ok || r.Status != "good" || r.MutationsKilled != 1 {
+			t.Errorf("unexpected fog TestRegister/valid record: %+v", r)
+		}
+		if r, ok := byKey[PackageTest{Package: "example.com/fog", TestName: "TestRegister/empty_ zero_kill"}]; !ok || r.Status != "zero_kills" {
+			t.Errorf("unexpected fog TestRegister/empty_ zero_kill record: %+v", r)
+		}
+		if r, ok := byKey[PackageTest{Package: "example.com/seo", TestName: "TestRegister"}]; !ok || r.Status != "zero_kills" {
+			t.Errorf("expected seo TestRegister to survive with status 'zero_kills', got: %+v (exists=%v)", r, ok)
+		}
+		if r, ok := byKey[PackageTest{Package: "example.com/vale", TestName: "TestRegister"}]; !ok || r.Status != "not_run" {
+			t.Errorf("expected vale TestRegister to survive with status 'not_run', got: %+v (exists=%v)", r, ok)
 		}
 	})
 

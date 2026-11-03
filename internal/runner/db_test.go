@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package runner
 
 import (
@@ -13,10 +27,10 @@ func TestInitDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitDB(:memory:) failed: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Verify tables exist
-	tables := []string{"selene", "selene_tests"}
+	tables := []string{"selene", "selene_tests", "selene_kills"}
 	for _, table := range tables {
 		var name string
 		err := db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&name)
@@ -47,7 +61,7 @@ func TestWriteResultsAndViews(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitDB failed: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	mutations := []MutationRecord{
 		{
@@ -150,7 +164,7 @@ func TestWriteResultsAndViews(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to query selene_survived: %v", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var survivedIDs []string
 	for rows.Next() {
@@ -216,34 +230,84 @@ func TestWriteResultsAndViews(t *testing.T) {
 	}
 }
 
-func TestWriteResults_ReplaceExisting(t *testing.T) {
+func TestWriteResults_FailsFastOnDuplicateID(t *testing.T) {
 	db, err := InitDB(":memory:")
 	if err != nil {
 		t.Fatalf("InitDB failed: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
-	initialMut := []MutationRecord{
-		{ID: "m1", Mutator: "mut1", File: "a.go", Line: 1, Col: 1, Status: "survived"},
+	dupMuts := []MutationRecord{
+		{ID: "m1", Mutator: "mut1", File: "a.go", Package: "example.com/pkg", FunctionName: "Foo", Line: 1, Col: 1, Status: "survived"},
+		{ID: "m1", Mutator: "mut1", File: "a.go", Package: "example.com/pkg", FunctionName: "Foo", Line: 1, Col: 5, Status: "killed", KilledBy: []string{"TestA"}},
 	}
-	if err := WriteResults(db, initialMut, nil); err != nil {
-		t.Fatalf("initial write failed: %v", err)
+	if err := WriteResults(db, dupMuts, nil); err == nil {
+		t.Fatalf("expected WriteResults to fail fast on duplicate primary key m1, but it succeeded")
 	}
+}
 
-	updatedMut := []MutationRecord{
-		{ID: "m1", Mutator: "mut1", File: "a.go", Line: 1, Col: 1, Status: "killed", KilledBy: []string{"TestA"}},
-	}
-	if err := WriteResults(db, updatedMut, nil); err != nil {
-		t.Fatalf("update write failed: %v", err)
-	}
-
-	var status, killedBy string
-	err = db.QueryRow("SELECT status, killed_by FROM selene WHERE id = 'm1'").Scan(&status, &killedBy)
+func TestWriteResults_CompositePrimaryKeyAndKillsTable(t *testing.T) {
+	db, err := InitDB(":memory:")
 	if err != nil {
-		t.Fatalf("query updated record failed: %v", err)
+		t.Fatalf("InitDB failed: %v", err)
 	}
-	if status != "killed" || killedBy != "TestA" {
-		t.Errorf("expected status 'killed' and killed_by 'TestA', got status=%q killed_by=%q", status, killedBy)
+	defer func() { _ = db.Close() }()
+
+	mutations := []MutationRecord{
+		{
+			ID:           "pkg/fog/fog.go:Arithmetic_10:0",
+			Mutator:      "ArithmeticMutator",
+			File:         "pkg/fog/fog.go",
+			Package:      "example.com/pkg/fog",
+			FunctionName: "Score",
+			Line:         10,
+			Col:          12,
+			Status:       "killed",
+			KilledBy:     []string{"TestRegister/sub1"},
+		},
+	}
+
+	// Same test_name "TestRegister" in multiple packages should not collide on (package, test_name) PK
+	tests := []TestRecord{
+		{
+			TestName:        "TestRegister/sub1",
+			Package:         "example.com/pkg/fog",
+			Status:          "good",
+			MutationsKilled: 1,
+			KilledMutantIDs: []string{"pkg/fog/fog.go:Arithmetic_10:0"},
+		},
+		{
+			TestName:        "TestRegister",
+			Package:         "example.com/pkg/seo",
+			Status:          "not_run",
+			MutationsKilled: 0,
+		},
+		{
+			TestName:        "TestRegister",
+			Package:         "example.com/pkg/vale",
+			Status:          "zero_kills",
+			MutationsKilled: 0,
+		},
+	}
+
+	if err := WriteResults(db, mutations, tests); err != nil {
+		t.Fatalf("WriteResults failed: %v", err)
+	}
+
+	var testCount int
+	if err := db.QueryRow("SELECT COUNT(*) FROM selene_tests").Scan(&testCount); err != nil {
+		t.Fatalf("count selene_tests failed: %v", err)
+	}
+	if testCount != 3 {
+		t.Errorf("expected 3 rows in selene_tests across packages, got %d", testCount)
+	}
+
+	var killCount int
+	if err := db.QueryRow("SELECT COUNT(*) FROM selene_kills WHERE mutant_id = 'pkg/fog/fog.go:Arithmetic_10:0' AND package = 'example.com/pkg/fog' AND test_name = 'TestRegister/sub1'").Scan(&killCount); err != nil {
+		t.Fatalf("query selene_kills failed: %v", err)
+	}
+	if killCount != 1 {
+		t.Errorf("expected 1 row in selene_kills, got %d", killCount)
 	}
 }
 
@@ -252,7 +316,7 @@ func TestWriteResults_TransactionRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitDB failed: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Initial data
 	mutations := []MutationRecord{
@@ -300,7 +364,7 @@ func TestSaveResultsToDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tempDir)
+	defer func() { _ = os.RemoveAll(tempDir) }()
 
 	dbPath := filepath.Join(tempDir, "nested", "dir", "test_selene.db")
 
@@ -325,7 +389,7 @@ func TestSaveResultsToDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to reopen saved db: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	summary, err := QuerySummary(db)
 	if err != nil {
@@ -341,7 +405,7 @@ func TestQuerySummary_Empty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitDB failed: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	summary, err := QuerySummary(db)
 	if err != nil {

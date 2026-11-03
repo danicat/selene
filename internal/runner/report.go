@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package runner
 
 import (
@@ -143,11 +157,6 @@ func CalculateTestStats(discoveredTests []string, rawKills map[string][]string) 
 			goodTests = append(goodTests, t)
 			continue
 		}
-		parent := ParentTestName(t)
-		if goodSet[parent] {
-			goodTests = append(goodTests, t)
-			continue
-		}
 		zeroKillTests = append(zeroKillTests, t)
 	}
 	sort.Strings(zeroKillTests)
@@ -164,6 +173,149 @@ func CalculateTestStats(discoveredTests []string, rawKills map[string][]string) 
 		ZeroKillTests:    zeroKillTests,
 		TestQualityScore: qualityScore,
 		AggregatedKills:  rawKills,
+	}
+}
+
+// ExtractLeafPackageTests filters out umbrella container tests strictly within the same package
+// and returns only standalone unit tests and individual subtest cases.
+func ExtractLeafPackageTests(allTests []PackageTest) []PackageTest {
+	byPkg := make(map[string][]string)
+	for _, pt := range allTests {
+		pkg := strings.TrimSpace(pt.Package)
+		tn := strings.TrimSpace(pt.TestName)
+		if tn == "" {
+			continue
+		}
+		byPkg[pkg] = append(byPkg[pkg], tn)
+	}
+
+	var result []PackageTest
+	for pkg, tests := range byPkg {
+		leaves := ExtractLeafTests(tests)
+		for _, leaf := range leaves {
+			result = append(result, PackageTest{Package: pkg, TestName: leaf})
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Package != result[j].Package {
+			return result[i].Package < result[j].Package
+		}
+		return result[i].TestName < result[j].TestName
+	})
+	return result
+}
+
+// BuildTestRecords constructs package-scoped TestRecords and TestStats from discovered,
+// executed, and killing tests. Container tests are pruned strictly per package.
+// Leaf tests with >0 kills get status 'good'; leaf tests that executed against >=1 mutant
+// with 0 kills get status 'zero_kills'; discovered leaf tests that never executed against
+// a mutant get status 'not_run'.
+func BuildTestRecords(discovered []PackageTest, executed map[PackageTest]bool, rawKills map[PackageTest][]string) ([]TestRecord, TestStats) {
+	allMap := make(map[PackageTest]bool)
+	for _, pt := range discovered {
+		pkg := strings.TrimSpace(pt.Package)
+		tn := strings.TrimSpace(pt.TestName)
+		if tn != "" {
+			allMap[PackageTest{Package: pkg, TestName: tn}] = true
+		}
+	}
+	for pt := range executed {
+		pkg := strings.TrimSpace(pt.Package)
+		tn := strings.TrimSpace(pt.TestName)
+		if tn != "" {
+			allMap[PackageTest{Package: pkg, TestName: tn}] = true
+		}
+	}
+	for pt := range rawKills {
+		pkg := strings.TrimSpace(pt.Package)
+		tn := strings.TrimSpace(pt.TestName)
+		if tn != "" {
+			allMap[PackageTest{Package: pkg, TestName: tn}] = true
+		}
+	}
+
+	candList := make([]PackageTest, 0, len(allMap))
+	for pt := range allMap {
+		candList = append(candList, pt)
+	}
+
+	leaves := ExtractLeafPackageTests(candList)
+
+	// Count how many packages share the same leaf test name so human/JSON reports
+	// disambiguate only when needed or keep clean test names.
+	nameCount := make(map[string]int)
+	for _, pt := range leaves {
+		nameCount[pt.TestName]++
+	}
+	formatLabel := func(pt PackageTest) string {
+		if nameCount[pt.TestName] > 1 && pt.Package != "" {
+			return pt.Package + "." + pt.TestName
+		}
+		return pt.TestName
+	}
+
+	var records []TestRecord
+	var goodTests []string
+	var zeroKillTests []string
+	aggKills := make(map[string][]string)
+
+	for _, pt := range leaves {
+		kills := rawKills[pt]
+		// Deduplicate and sort kills
+		if len(kills) > 0 {
+			seen := make(map[string]bool, len(kills))
+			dedup := make([]string, 0, len(kills))
+			for _, id := range kills {
+				if id != "" && !seen[id] {
+					seen[id] = true
+					dedup = append(dedup, id)
+				}
+			}
+			sort.Strings(dedup)
+			kills = dedup
+		}
+
+		label := formatLabel(pt)
+		if len(kills) > 0 {
+			records = append(records, TestRecord{
+				TestName:        pt.TestName,
+				Package:         pt.Package,
+				Status:          "good",
+				MutationsKilled: len(kills),
+				KilledMutantIDs: kills,
+			})
+			goodTests = append(goodTests, label)
+			aggKills[label] = kills
+		} else {
+			status := "zero_kills"
+			if len(executed) > 0 && !executed[pt] {
+				status = "not_run"
+			}
+			records = append(records, TestRecord{
+				TestName:        pt.TestName,
+				Package:         pt.Package,
+				Status:          status,
+				MutationsKilled: 0,
+			})
+			zeroKillTests = append(zeroKillTests, label)
+		}
+	}
+
+	sort.Strings(goodTests)
+	sort.Strings(zeroKillTests)
+
+	totalTests := len(leaves)
+	qualityScore := 0.0
+	if totalTests > 0 {
+		qualityScore = (float64(len(goodTests)) / float64(totalTests)) * 100.0
+	}
+
+	return records, TestStats{
+		TotalTests:       totalTests,
+		GoodTests:        goodTests,
+		ZeroKillTests:    zeroKillTests,
+		TestQualityScore: qualityScore,
+		AggregatedKills:  aggKills,
 	}
 }
 
@@ -287,54 +439,54 @@ func PrintHumanReport(w io.Writer, report *Report, stats TestStats, verbose bool
 	}
 
 	if report != nil && report.TimeboxExpired {
-		fmt.Fprintf(w, "\n⏰ Timebox reached (%v). Evaluated %d mutations (%d remaining out of %d total in codebase).\n",
+		_, _ = fmt.Fprintf(w, "\n⏰ Timebox reached (%v). Evaluated %d mutations (%d remaining out of %d total in codebase).\n",
 			report.TimeboxDuration, totalMut, report.RemainingTasks, report.TotalDiscovered)
 	}
 
-	fmt.Fprintf(w, "\nTotal mutations: %d\n", totalMut)
-	fmt.Fprintf(w, "Killed:          %d\n", killed)
-	fmt.Fprintf(w, "Timeouts:        %d\n", timeouts)
-	fmt.Fprintf(w, "Survived:        %d\n", survived)
-	fmt.Fprintf(w, "Uncovered:       %d\n", uncovered)
+	_, _ = fmt.Fprintf(w, "\nTotal mutations: %d\n", totalMut)
+	_, _ = fmt.Fprintf(w, "Killed:          %d\n", killed)
+	_, _ = fmt.Fprintf(w, "Timeouts:        %d\n", timeouts)
+	_, _ = fmt.Fprintf(w, "Survived:        %d\n", survived)
+	_, _ = fmt.Fprintf(w, "Uncovered:       %d\n", uncovered)
 	if excluded > 0 {
-		fmt.Fprintf(w, "Safety-excluded: %d\n", excluded)
+		_, _ = fmt.Fprintf(w, "Safety-excluded: %d\n", excluded)
 	}
 	if buildFailures > 0 {
-		fmt.Fprintf(w, "Build Failures:  %d\n", buildFailures)
+		_, _ = fmt.Fprintf(w, "Build Failures:  %d\n", buildFailures)
 	}
 
 	if report != nil && len(report.ExcludedList) > 0 {
-		fmt.Fprintln(w, "\nSafety-excluded mutations:")
+		_, _ = fmt.Fprintln(w, "\nSafety-excluded mutations:")
 		for _, ex := range report.ExcludedList {
-			fmt.Fprintf(w, "- %s:%d:%d: %s (%s)\n", ex.File, ex.Line, ex.Col, ex.Mutator, ex.Reason)
+			_, _ = fmt.Fprintf(w, "- %s:%d:%d: %s (%s)\n", ex.File, ex.Line, ex.Col, ex.Mutator, ex.Reason)
 		}
 	}
 
-	fmt.Fprintf(w, "\nTotal tests:     %d\n", stats.TotalTests)
-	fmt.Fprintf(w, "Good tests:      %d\n", len(stats.GoodTests))
-	fmt.Fprintf(w, "Zero-kill tests: %d\n", len(stats.ZeroKillTests))
+	_, _ = fmt.Fprintf(w, "\nTotal tests:     %d\n", stats.TotalTests)
+	_, _ = fmt.Fprintf(w, "Good tests:      %d\n", len(stats.GoodTests))
+	_, _ = fmt.Fprintf(w, "Zero-kill tests: %d\n", len(stats.ZeroKillTests))
 
 	if len(stats.ZeroKillTests) > 0 {
-		fmt.Fprintln(w, "\nZero-kill tests (caught 0 mutations):")
+		_, _ = fmt.Fprintln(w, "\nZero-kill tests (caught 0 mutations):")
 		for _, test := range stats.ZeroKillTests {
-			fmt.Fprintf(w, "- %s\n", test)
+			_, _ = fmt.Fprintf(w, "- %s\n", test)
 		}
 	}
 
 	if verbose && len(stats.GoodTests) > 0 {
-		fmt.Fprintln(w, "\nGood tests details:")
+		_, _ = fmt.Fprintln(w, "\nGood tests details:")
 		killsMap := stats.AggregatedKills
 		if killsMap == nil && report != nil {
 			killsMap = report.TestKills
 		}
 		for _, test := range stats.GoodTests {
 			kills := killsMap[test]
-			fmt.Fprintf(w, "- %s (caught %d mutations): %s\n", test, len(kills), strings.Join(kills, ", "))
+			_, _ = fmt.Fprintf(w, "- %s (caught %d mutations): %s\n", test, len(kills), strings.Join(kills, ", "))
 		}
 	}
 
-	fmt.Fprintf(w, "\nMutation Score:     %.2f%% (killed/total mutations)\n", mutScore)
-	fmt.Fprintf(w, "Test Quality Score: %.2f%% (good tests/total tests)\n", stats.TestQualityScore)
+	_, _ = fmt.Fprintf(w, "\nMutation Score:     %.2f%% (killed/total mutations)\n", mutScore)
+	_, _ = fmt.Fprintf(w, "Test Quality Score: %.2f%% (good tests/total tests)\n", stats.TestQualityScore)
 }
 
 // DiscoverTests discovers all top-level test functions in the specified package directory.

@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package runner
 
 import (
@@ -16,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,33 +54,37 @@ type ParsedFile struct {
 }
 
 type Config struct {
-	Verbose         bool
-	MutationDir     string
-	Mutators        []mutator.Mutator
-	Workers         int
-	Seed            int64
-	Shuffle         bool
-	Timeout         time.Duration
-	DBPath          string
-	TestIndex       TestIndex
-	Timebox         time.Duration
+	Verbose     bool
+	MutationDir string
+	Mutators    []mutator.Mutator
+	Workers     int
+	Seed        int64
+	Shuffle     bool
+	Timeout     time.Duration
+	DBPath      string
+	TestIndex   TestIndex
+	Timebox     time.Duration
 }
 
 type Report struct {
-	Total           int
-	Killed          int
-	Timeouts        int
-	Survived        int
-	Uncovered       int
-	Excluded        int
-	BuildFailures   int
-	TimeboxDuration time.Duration       // configured timebox (0 if none)
-	TimeboxExpired  bool                // true if run was terminated by timebox
-	RemainingTasks  int                 // number of mutation tasks that were not executed due to timebox
-	TotalDiscovered int                 // total candidate mutations found across the codebase
-	TestKills       map[string][]string // test name -> list of mutation IDs
-	ExecutedTests   map[string]bool     // all executed test/subtest names
-	ExcludedList    []ExcludedMutant    // analytics on excluded mutations
+	Total                  int
+	Killed                 int
+	Timeouts               int
+	Survived               int
+	Uncovered              int
+	Excluded               int
+	BuildFailures          int
+	TimeboxDuration        time.Duration            // configured timebox (0 if none)
+	TimeboxExpired         bool                     // true if run was terminated by timebox
+	RemainingTasks         int                      // number of mutation tasks that were not executed due to timebox
+	TotalDiscovered        int                      // total candidate mutations found across the codebase
+	TestKills              map[string][]string      // test name -> list of mutation IDs
+	ExecutedTests          map[string]bool          // all executed test/subtest names
+	PackageTestKills       map[PackageTest][]string // (package, test_name) -> list of mutation IDs
+	ExecutedPackageTests   map[PackageTest]bool     // all executed (package, test_name) pairs
+	DiscoveredPackageTests []PackageTest            // all discovered (package, test_name) pairs
+	Stats                  *TestStats               // pre-computed package-scoped test stats
+	ExcludedList           []ExcludedMutant         // analytics on excluded mutations
 }
 
 func (r Report) Score() float64 {
@@ -111,11 +130,181 @@ func findModuleRoot(dir string) string {
 	return dir
 }
 
+// workspaceRelPath converts filename into a slash-separated path relative to the Go module root.
+func workspaceRelPath(filename string) string {
+	abs, err := filepath.Abs(filename)
+	if err != nil {
+		return filepath.ToSlash(filepath.Clean(filename))
+	}
+	modRoot := findModuleRoot(filepath.Dir(abs))
+	if modRoot != "" {
+		if rel, err := filepath.Rel(modRoot, abs); err == nil && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(filepath.Clean(filename))
+}
+
+// enclosingFuncName returns the function or method name of the *ast.FuncDecl enclosing pos.
+func enclosingFuncName(file *ast.File, pos token.Pos) string {
+	if file == nil {
+		return ""
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			if pos >= fn.Pos() && pos <= fn.End() && fn.Name != nil {
+				return fn.Name.Name
+			}
+		}
+	}
+	return ""
+}
+
+// switchCaseInfo holds line bounds when a mutation position lies inside a case/comm clause condition.
+type switchCaseInfo struct {
+	switchStartLine int
+	switchEndLine   int
+	bodyFirstLine   int // 0 if case body is empty
+}
+
+// findEnclosingCaseCondition checks if mutPos is inside the condition header of a CaseClause or CommClause
+// (`cc.Case <= mutPos <= cc.Colon`) and returns the line bounds of the enclosing switch/select statement.
+func findEnclosingCaseCondition(pf *ParsedFile, mutPos token.Pos) (switchCaseInfo, bool) {
+	if pf == nil || pf.File == nil || pf.Fset == nil {
+		return switchCaseInfo{}, false
+	}
+	var info switchCaseInfo
+	found := false
+
+	checkBlock := func(swPos, swEnd token.Pos, list []ast.Stmt) {
+		for _, stmt := range list {
+			switch cc := stmt.(type) {
+			case *ast.CaseClause:
+				if mutPos >= cc.Case && mutPos <= cc.Colon {
+					info.switchStartLine = pf.Fset.Position(swPos).Line
+					info.switchEndLine = pf.Fset.Position(swEnd).Line
+					if len(cc.Body) > 0 {
+						info.bodyFirstLine = pf.Fset.Position(cc.Body[0].Pos()).Line
+					}
+					found = true
+					return
+				}
+			case *ast.CommClause:
+				if mutPos >= cc.Case && mutPos <= cc.Colon {
+					info.switchStartLine = pf.Fset.Position(swPos).Line
+					info.switchEndLine = pf.Fset.Position(swEnd).Line
+					if len(cc.Body) > 0 {
+						info.bodyFirstLine = pf.Fset.Position(cc.Body[0].Pos()).Line
+					}
+					found = true
+					return
+				}
+			}
+		}
+	}
+
+	ast.Inspect(pf.File, func(n ast.Node) bool {
+		if found || n == nil {
+			return !found
+		}
+		switch sw := n.(type) {
+		case *ast.SwitchStmt:
+			if mutPos >= sw.Pos() && mutPos <= sw.End() && sw.Body != nil {
+				checkBlock(sw.Pos(), sw.End(), sw.Body.List)
+			}
+		case *ast.TypeSwitchStmt:
+			if mutPos >= sw.Pos() && mutPos <= sw.End() && sw.Body != nil {
+				checkBlock(sw.Pos(), sw.End(), sw.Body.List)
+			}
+		case *ast.SelectStmt:
+			if mutPos >= sw.Pos() && mutPos <= sw.End() && sw.Body != nil {
+				checkBlock(sw.Pos(), sw.End(), sw.Body.List)
+			}
+		}
+		return !found
+	})
+	return info, found
+}
+
+// isMutationCovered checks whether the mutated line is covered, accounting for Go's coverprofile
+// behavior on switch/case and select/case clauses where the case condition line lies between blocks.
+func isMutationCovered(idx TestIndex, pf *ParsedFile, filename string, mutPos token.Pos, line int) bool {
+	if idx == nil {
+		return true
+	}
+	if idx.IsCovered(filename, line) {
+		return true
+	}
+	info, ok := findEnclosingCaseCondition(pf, mutPos)
+	if !ok {
+		return false
+	}
+	// 1. If the first statement of this case's body is covered, the case condition was definitely evaluated.
+	if info.bodyFirstLine > 0 && idx.IsCovered(filename, info.bodyFirstLine) {
+		return true
+	}
+	// 2. If lines both at/before this case (e.g. switch header) and at/after this case (e.g. later case or default)
+	// within the same switch statement are covered, control flow passed through this case condition.
+	covBefore := false
+	for l := info.switchStartLine; l <= line; l++ {
+		if idx.IsCovered(filename, l) {
+			covBefore = true
+			break
+		}
+	}
+	if !covBefore {
+		return false
+	}
+	for l := line; l <= info.switchEndLine; l++ {
+		if idx.IsCovered(filename, l) {
+			return true
+		}
+	}
+	return false
+}
+
+// coveringTestsForMutation returns all covering tests for a mutation, falling back to tests covering
+// the enclosing switch/select statement when the mutation is on a case condition line.
+func coveringTestsForMutation(idx TestIndex, pf *ParsedFile, filename string, mutPos token.Pos, line int) []string {
+	if idx == nil {
+		return nil
+	}
+	tests := idx.GetCoveringTests(filename, line)
+	if len(tests) > 0 {
+		return tests
+	}
+	info, ok := findEnclosingCaseCondition(pf, mutPos)
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]bool)
+	if info.bodyFirstLine > 0 {
+		for _, t := range idx.GetCoveringTests(filename, info.bodyFirstLine) {
+			seen[t] = true
+		}
+	}
+	if len(seen) == 0 {
+		for l := info.switchStartLine; l <= info.switchEndLine; l++ {
+			for _, t := range idx.GetCoveringTests(filename, l) {
+				seen[t] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for t := range seen {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
 type mutationResult struct {
 	status        string // "killed", "survived", "uncovered", "killed (timeout)", "build_failure", "excluded"
 	mutID         string
 	mutator       string
 	filename      string
+	pkgPath       string
+	funcName      string
 	line          int
 	col           int
 	reason        string
@@ -167,6 +356,42 @@ func Run(patterns []string, config Config) (*Report, error) {
 		return nil, fmt.Errorf("no files found to mutate")
 	}
 
+	// Map file and directory paths to their Go package ImportPath
+	pkgByDir := make(map[string]string, len(targets))
+	pkgByFile := make(map[string]string)
+	for _, tgt := range targets {
+		if absDir, err := filepath.Abs(tgt.Dir); err == nil {
+			pkgByDir[absDir] = tgt.ImportPath
+		}
+		pkgByDir[filepath.Clean(tgt.Dir)] = tgt.ImportPath
+		for _, gf := range tgt.GoFiles {
+			if absGF, err := filepath.Abs(gf); err == nil {
+				pkgByFile[absGF] = tgt.ImportPath
+			}
+			pkgByFile[filepath.Clean(gf)] = tgt.ImportPath
+		}
+	}
+	resolvePkgForFile := func(f string) string {
+		if absF, err := filepath.Abs(f); err == nil {
+			if p, ok := pkgByFile[absF]; ok {
+				return p
+			}
+			if p, ok := pkgByDir[filepath.Dir(absF)]; ok {
+				return p
+			}
+		}
+		if p, ok := pkgByFile[filepath.Clean(f)]; ok {
+			return p
+		}
+		if p, ok := pkgByDir[filepath.Dir(filepath.Clean(f))]; ok {
+			return p
+		}
+		if len(targets) == 1 {
+			return targets[0].ImportPath
+		}
+		return ""
+	}
+
 	if config.Shuffle {
 		r.Shuffle(len(filenames), func(i, j int) {
 			filenames[i], filenames[j] = filenames[j], filenames[i]
@@ -197,6 +422,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 	defer cancel()
 
 	// 2. Generate Per-Test Coverage Index
+	var memTestIndex *MemoryTestIndex
 	if config.TestIndex == nil {
 		if config.Verbose {
 			log.Println("profiling test coverage...")
@@ -209,14 +435,20 @@ func Run(patterns []string, config Config) (*Report, error) {
 			return nil, fmt.Errorf("coverage profiling failed: %w", err)
 		}
 		config.TestIndex = testIndex
+		memTestIndex = testIndex
+	} else if mti, ok := config.TestIndex.(*MemoryTestIndex); ok {
+		memTestIndex = mti
 	}
 
 	// 3. Mutation Pipeline
 	type task struct {
-		pf       *ParsedFile
-		filename string
-		mut      mutator.Mutation
-		mutator  string
+		pf          *ParsedFile
+		absFilename string
+		relFilename string
+		pkgPath     string
+		funcName    string
+		mut         mutator.Mutation
+		mutator     string
 	}
 
 	var taskList []task
@@ -237,7 +469,10 @@ func Run(patterns []string, config Config) (*Report, error) {
 			continue
 		}
 
+		relFile := workspaceRelPath(filename)
+		pkgPath := resolvePkgForFile(filename)
 		exclusions := mutator.BuildDestructiveExclusionSet(pf.File, pf.Fset)
+		fileSeq := 0
 
 		ast.Inspect(pf.File, func(n ast.Node) bool {
 			if n == nil {
@@ -247,7 +482,10 @@ func Run(patterns []string, config Config) (*Report, error) {
 				muts := m.Check(n)
 				for _, mut := range muts {
 					totalDiscovered++
+					mut.ID = fmt.Sprintf("%s:%s:%d", relFile, mut.ID, fileSeq)
+					fileSeq++
 					pos := pf.Fset.Position(mut.Pos)
+					funcName := enclosingFuncName(pf.File, mut.Pos)
 
 					// Check if this AST node is excluded for safety
 					if reason, isExcluded := exclusions[n]; isExcluded {
@@ -255,7 +493,9 @@ func Run(patterns []string, config Config) (*Report, error) {
 							status:   "excluded",
 							mutID:    mut.ID,
 							mutator:  m.Name(),
-							filename: filename,
+							filename: relFile,
+							pkgPath:  pkgPath,
+							funcName: funcName,
 							line:     pos.Line,
 							col:      pos.Column,
 							reason:   reason,
@@ -264,18 +504,28 @@ func Run(patterns []string, config Config) (*Report, error) {
 						continue
 					}
 
-					if !config.TestIndex.IsCovered(filename, pos.Line) {
+					if !isMutationCovered(config.TestIndex, pf, filename, mut.Pos, pos.Line) {
 						earlyResults = append(earlyResults, mutationResult{
 							status:   "uncovered",
 							mutID:    mut.ID,
 							mutator:  m.Name(),
-							filename: filename,
+							filename: relFile,
+							pkgPath:  pkgPath,
+							funcName: funcName,
 							line:     pos.Line,
 							col:      pos.Column,
 						})
 						continue
 					}
-					taskList = append(taskList, task{pf: pf, filename: filename, mut: mut, mutator: m.Name()})
+					taskList = append(taskList, task{
+						pf:          pf,
+						absFilename: filename,
+						relFilename: relFile,
+						pkgPath:     pkgPath,
+						funcName:    funcName,
+						mut:         mut,
+						mutator:     m.Name(),
+					})
 				}
 			}
 			return true
@@ -298,8 +548,10 @@ func Run(patterns []string, config Config) (*Report, error) {
 
 	go func() {
 		report := &Report{
-			TestKills:     make(map[string][]string),
-			ExecutedTests: make(map[string]bool),
+			TestKills:            make(map[string][]string),
+			ExecutedTests:        make(map[string]bool),
+			PackageTestKills:     make(map[PackageTest][]string),
+			ExecutedPackageTests: make(map[PackageTest]bool),
 		}
 		for res := range results {
 			mutResultsMu.Lock()
@@ -308,6 +560,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 
 			for _, t := range res.executed {
 				report.ExecutedTests[t] = true
+				report.ExecutedPackageTests[PackageTest{Package: res.pkgPath, TestName: t}] = true
 			}
 
 			report.Total++
@@ -317,6 +570,8 @@ func Run(patterns []string, config Config) (*Report, error) {
 				report.Killed++
 				for _, test := range res.killedBy {
 					report.TestKills[test] = append(report.TestKills[test], res.mutID)
+					pt := PackageTest{Package: res.pkgPath, TestName: test}
+					report.PackageTestKills[pt] = append(report.PackageTestKills[pt], res.mutID)
 				}
 			case "killed (timeout)":
 				report.Timeouts++
@@ -373,7 +628,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 					break
 				}
 
-				mutatedFile := filepath.Join(workerDir, filepath.Base(t.filename))
+				mutatedFile := filepath.Join(workerDir, filepath.Base(t.absFilename))
 				var pos token.Position
 				var writeErr error
 
@@ -395,7 +650,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 				bFailures := 0
 				var killedBy []string
 
-				absOrig, _ := filepath.Abs(t.filename)
+				absOrig, _ := filepath.Abs(t.absFilename)
 				overlays := map[string]string{absOrig: mutatedFile}
 				if err := createOverlayFile(overlayPath, overlays); err != nil {
 					if config.Verbose {
@@ -409,7 +664,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 				// Targeted test filtering: run only tests that cover this mutated line
 				runFilter := ""
 				if config.TestIndex != nil {
-					coveringTests := config.TestIndex.GetCoveringTests(t.filename, pos.Line)
+					coveringTests := coveringTestsForMutation(config.TestIndex, t.pf, t.absFilename, t.mut.Pos, pos.Line)
 					if len(coveringTests) > 0 {
 						runFilter = BuildRunFilter(coveringTests)
 					}
@@ -447,6 +702,8 @@ func Run(patterns []string, config Config) (*Report, error) {
 					}
 					if killed {
 						status = "killed"
+						// Prune parent container tests from killedBy so only leaf tests are recorded (Fixes S5)
+						killedBy = ExtractLeafTests(killedBy)
 					}
 				}
 
@@ -454,7 +711,9 @@ func Run(patterns []string, config Config) (*Report, error) {
 					status:        status,
 					mutID:         t.mut.ID,
 					mutator:       t.mutator,
-					filename:      t.filename,
+					filename:      t.relFilename,
+					pkgPath:       t.pkgPath,
+					funcName:      t.funcName,
 					line:          pos.Line,
 					col:           pos.Column,
 					buildFailures: bFailures,
@@ -497,6 +756,50 @@ func Run(patterns []string, config Config) (*Report, error) {
 		rep.TotalDiscovered = rep.Total
 	}
 
+	// Collect all discovered (package, test_name) pairs from:
+	// 1. MemoryTestIndex baseline profiling (-test.v subtests + top-level tests)
+	// 2. DiscoverTests(target.Dir) top-level tests per target package
+	// 3. all_tests table in config.DBPath (if present and scoped to target packages)
+	// 4. ExecutedPackageTests during mutation runs
+	targetPkgSet := make(map[string]bool, len(targets))
+	for _, tgt := range targets {
+		targetPkgSet[tgt.ImportPath] = true
+	}
+
+	var discoveredPkgTests []PackageTest
+	if memTestIndex != nil {
+		discoveredPkgTests = append(discoveredPkgTests, memTestIndex.DiscoveredTests()...)
+	}
+	if !expired {
+		for _, target := range targets {
+			tests, err := DiscoverTests(target.Dir)
+			if err == nil {
+				for _, tn := range tests {
+					discoveredPkgTests = append(discoveredPkgTests, PackageTest{
+						Package:  target.ImportPath,
+						TestName: tn,
+					})
+				}
+			}
+		}
+	}
+	if config.DBPath != "" {
+		if dbTests, err := ReadAllTestsFromDB(config.DBPath); err == nil {
+			for _, pt := range dbTests {
+				if len(targetPkgSet) == 0 || targetPkgSet[pt.Package] {
+					discoveredPkgTests = append(discoveredPkgTests, pt)
+				}
+			}
+		}
+	}
+	for pt := range rep.ExecutedPackageTests {
+		discoveredPkgTests = append(discoveredPkgTests, pt)
+	}
+
+	rep.DiscoveredPackageTests = ExtractLeafPackageTests(discoveredPkgTests)
+	testRecords, pkgStats := BuildTestRecords(discoveredPkgTests, rep.ExecutedPackageTests, rep.PackageTestKills)
+	rep.Stats = &pkgStats
+
 	// Save to SQLite database if requested
 	if config.DBPath != "" {
 		db := NewDatabase(config.DBPath)
@@ -507,56 +810,20 @@ func Run(patterns []string, config Config) (*Report, error) {
 				dbStatus = "timeout"
 			}
 			mutRecords = append(mutRecords, MutationRecord{
-				ID:       r.mutID,
-				Mutator:  r.mutator,
-				File:     r.filename,
-				Line:     r.line,
-				Col:      r.col,
-				Status:   dbStatus,
-				KilledBy: r.killedBy,
+				ID:           r.mutID,
+				Mutator:      r.mutator,
+				File:         r.filename,
+				Package:      r.pkgPath,
+				FunctionName: r.funcName,
+				Line:         r.line,
+				Col:          r.col,
+				Status:       dbStatus,
+				KilledBy:     r.killedBy,
 			})
 		}
 
-		// Collect discovered tests from targets and executed tests
-		var discoveredTests []string
-		if !expired {
-			for _, target := range targets {
-				tests, err := DiscoverTests(target.Dir)
-				if err == nil {
-					discoveredTests = append(discoveredTests, tests...)
-				}
-			}
-		}
-		for t := range rep.ExecutedTests {
-			discoveredTests = append(discoveredTests, t)
-		}
-
-		stats := CalculateTestStats(discoveredTests, rep.TestKills)
-		var testRecords []TestRecord
-		pkgName := ""
-		if len(targets) > 0 {
-			pkgName = targets[0].ImportPath
-		}
-		for _, gt := range stats.GoodTests {
-			testRecords = append(testRecords, TestRecord{
-				TestName:        gt,
-				Package:         pkgName,
-				Status:          "good",
-				MutationsKilled: len(stats.AggregatedKills[gt]),
-				KilledMutantIDs: stats.AggregatedKills[gt],
-			})
-		}
-		for _, zkt := range stats.ZeroKillTests {
-			testRecords = append(testRecords, TestRecord{
-				TestName:        zkt,
-				Package:         pkgName,
-				Status:          "zero_kills",
-				MutationsKilled: 0,
-			})
-		}
-
-		if err := db.SaveResults(mutRecords, testRecords); err != nil && config.Verbose {
-			log.Printf("failed to save results to database %s: %v", config.DBPath, err)
+		if err := db.SaveResults(mutRecords, testRecords); err != nil {
+			return rep, fmt.Errorf("failed to save results to database %s: %w", config.DBPath, err)
 		}
 	}
 

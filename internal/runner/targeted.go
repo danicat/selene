@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package runner
 
 import (
@@ -27,17 +41,54 @@ type coverageRange struct {
 	testName  string
 }
 
+// PackageTest identifies a test or subtest within a specific Go package import path.
+type PackageTest struct {
+	Package  string
+	TestName string
+}
+
 // MemoryTestIndex is an in-memory thread-safe implementation of TestIndex.
 type MemoryTestIndex struct {
-	mu     sync.RWMutex
-	ranges map[string][]coverageRange // keyed by normalized file path
+	mu         sync.RWMutex
+	ranges     map[string][]coverageRange // keyed by normalized file path
+	discovered map[PackageTest]bool       // all tests and subtests observed during profiling
 }
 
 // NewMemoryTestIndex creates a new in-memory test coverage index.
 func NewMemoryTestIndex() *MemoryTestIndex {
 	return &MemoryTestIndex{
-		ranges: make(map[string][]coverageRange),
+		ranges:     make(map[string][]coverageRange),
+		discovered: make(map[PackageTest]bool),
 	}
+}
+
+// AddDiscoveredTest records a test or subtest name discovered in pkg during profiling.
+func (idx *MemoryTestIndex) AddDiscoveredTest(pkg, testName string) {
+	pkg = strings.TrimSpace(pkg)
+	testName = strings.TrimSpace(testName)
+	if testName == "" {
+		return
+	}
+	idx.mu.Lock()
+	idx.discovered[PackageTest{Package: pkg, TestName: testName}] = true
+	idx.mu.Unlock()
+}
+
+// DiscoveredTests returns all (package, test_name) pairs recorded during coverage profiling.
+func (idx *MemoryTestIndex) DiscoveredTests() []PackageTest {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	out := make([]PackageTest, 0, len(idx.discovered))
+	for pt := range idx.discovered {
+		out = append(out, pt)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Package != out[j].Package {
+			return out[i].Package < out[j].Package
+		}
+		return out[i].TestName < out[j].TestName
+	})
+	return out
 }
 
 // normalizePath cleans and standardizes file path for consistent matching.
@@ -219,6 +270,9 @@ func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers in
 		if err != nil || len(tests) == 0 {
 			continue
 		}
+		for _, t := range tests {
+			index.AddDiscoveredTest(target.ImportPath, t)
+		}
 
 		testBin := filepath.Join(tempDir, fmt.Sprintf("test_pkg_%d.bin", targetIdx))
 		if runtime.GOOS == "windows" {
@@ -253,7 +307,7 @@ func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers in
 		var errMu sync.Mutex
 		var firstErr error
 
-		for w := 0; w < numWorkers; w++ {
+		for range numWorkers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -263,7 +317,7 @@ func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers in
 					}
 
 					covFile := filepath.Join(tempDir, fmt.Sprintf("cov_%d_%d.out", targetIdx, job.index))
-					runCmd := exec.CommandContext(ctx, testBin, "-test.run", "^"+regexp.QuoteMeta(job.testName)+"$", "-test.coverprofile="+covFile)
+					runCmd := exec.CommandContext(ctx, testBin, "-test.v", "-test.run", "^"+regexp.QuoteMeta(job.testName)+"$", "-test.coverprofile="+covFile)
 					runCmd.Dir = target.Dir
 					out, err := runCmd.CombinedOutput()
 					if err != nil {
@@ -274,6 +328,16 @@ func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers in
 						errMu.Unlock()
 						_ = os.Remove(covFile)
 						return
+					}
+
+					for line := range strings.SplitSeq(string(out), "\n") {
+						line = strings.TrimSpace(line)
+						if after, ok := strings.CutPrefix(line, "=== RUN"); ok {
+							subName := strings.TrimSpace(after)
+							if subName != "" {
+								index.AddDiscoveredTest(target.ImportPath, subName)
+							}
+						}
 					}
 
 					cov, err := LoadCoverage(covFile)

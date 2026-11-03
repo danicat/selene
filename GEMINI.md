@@ -17,7 +17,7 @@ TestQuery (`tq`) and Selene integrate seamlessly for reporting and persisting mu
 ```
 
 1. **Native Coverage Profiling**: Selene natively profiles statement-level test coverage using the Go toolchain, indexing which tests cover each line in memory (`TestIndex`). When evaluating a mutant, Selene executes **only the tests that cover that line** using `-run '^(TestA|TestB)$'`. Mutants on uncovered lines are classified as `uncovered` without running tests.
-2. **Results Persistence**: When `--db` is passed, Selene writes all mutant outcomes and test effectiveness rankings directly into SQLite, creating tables (`selene`, `selene_tests`) and diagnostic views (`selene_survived`, `selene_zero_kill_tests`, `selene_summary`).
+2. **Results Persistence**: When `--db` is passed, Selene writes all mutant outcomes and test effectiveness rankings directly into SQLite, creating tables (`selene`, `selene_tests`, `selene_kills`) and diagnostic views (`selene_survived`, `selene_excluded`, `selene_zero_kill_tests`, `selene_summary`). Note that `selene_tests` uses a composite `PRIMARY KEY (package, test_name)`.
 3. **Diagnosis with TestQuery**: Developers use `tq query` or SQLite directly to inspect surviving mutants and unproven tests.
 
 ---
@@ -50,7 +50,7 @@ tq query "SELECT * FROM selene_zero_kill_tests"
 ### 1. Identify Surviving Mutants (Test Coverage Gaps)
 Find all code mutants that survived test execution:
 ```sql
-SELECT id, mutator, file, line, col 
+SELECT id, mutator, package, file, function_name, line, col 
 FROM selene 
 WHERE status = 'survived'
 ORDER BY file, line;
@@ -80,17 +80,26 @@ LIMIT 10;
 ### 4. Inspect Safety-Excluded Mutations
 Inspect mutations pruned automatically for host safety (e.g., arguments and guards to `os.RemoveAll`, `exec.Command`, etc.):
 ```sql
-SELECT id, mutator, file, line, col, reason 
+SELECT id, mutator, package, file, function_name, line, col, reason 
 FROM selene_excluded;
 ```
 
-### 5. Overall Session Summary
+### 5. Query Normalized Mutant Kills (`selene_kills`)
+Join `selene_kills` with `selene` to inspect which test killed each mutant:
+```sql
+SELECT k.package, k.test_name, s.id, s.mutator, s.file, s.function_name, s.line
+FROM selene_kills k
+JOIN selene s ON s.id = k.mutant_id
+ORDER BY k.package, k.test_name;
+```
+
+### 6. Overall Session Summary
 Query aggregated mutation testing statistics:
 ```sql
 SELECT * FROM selene_summary;
 ```
 
-### 5. Check Line Coverage for a Function / File
+### 7. Check Line Coverage for a Function / File
 Verify which tests execute a given line in the codebase:
 ```sql
 SELECT test_name, count 
@@ -100,9 +109,9 @@ WHERE file LIKE '%expression.go'
   AND end_line >= 42;
 ```
 
-### 6. Correlate Surviving Mutants with Line Execution Counts
+### 8. Correlate Surviving Mutants with Line Execution Counts
 ```sql
-SELECT s.id, s.file, s.line, s.mutator, tc.test_name, tc.count
+SELECT s.id, s.package, s.file, s.function_name, s.line, s.mutator, tc.test_name, tc.count
 FROM selene s
 LEFT JOIN test_coverage tc 
   ON s.file = tc.file 

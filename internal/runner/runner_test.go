@@ -1,9 +1,24 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package runner
 
 import (
 	"go/ast"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -358,9 +373,9 @@ func TestSlowMultiply(t *testing.T) {
 	config := Config{
 		MutationDir: mutDir,
 		Mutators:    []mutator.Mutator{&mutator.ArithmeticMutator{}},
-		Workers:   2,
-		Timeout:   5 * time.Second,
-		TestIndex: idx,
+		Workers:     2,
+		Timeout:     5 * time.Second,
+		TestIndex:   idx,
 	}
 
 	report, err := Run([]string{srcPath}, config)
@@ -437,5 +452,144 @@ func TestIncr(t *testing.T) {
 	}
 	if summary.Killed != report.Killed {
 		t.Errorf("DB killed (%d) != report killed (%d)", summary.Killed, report.Killed)
+	}
+}
+
+func TestRun_SwitchCaseCoverageAndSubtestPruning(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module example.com/fogtest\n\ngo 1.20\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	src := `package fogtest
+
+func ClassifyFogIndex(score float64) string {
+	switch {
+	case score < 11:
+		return "accessible"
+	case score <= 15:
+		return "ideal"
+	case score <= 18:
+		return "academic"
+	default:
+		return "complex"
+	}
+}
+
+func ChainedBool(a, b, c bool) bool {
+	return a && b && c
+}
+`
+	srcPath := filepath.Join(tmpDir, "fog.go")
+	if err := os.WriteFile(srcPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	testSrc := `package fogtest
+
+import "testing"
+
+func TestClassifyFogIndex(t *testing.T) {
+	cases := []struct {
+		name  string
+		score float64
+		want  string
+	}{
+		{"accessible", 10, "accessible"},
+		{"boundary_11", 11, "ideal"},
+		{"boundary_15", 15, "ideal"},
+		{"boundary_18", 18, "academic"},
+		{"complex", 20, "complex"},
+		{"zero_kill_extra", 25, "complex"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyFogIndex(tc.score); got != tc.want {
+				t.Fatalf("ClassifyFogIndex(%v) = %q, want %q", tc.score, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChainedBool(t *testing.T) {
+	if !ChainedBool(true, true, true) {
+		t.Fatal("expected true")
+	}
+	if ChainedBool(true, false, true) {
+		t.Fatal("expected false")
+	}
+	if ChainedBool(true, true, false) {
+		t.Fatal("expected false")
+	}
+}
+`
+	testPath := filepath.Join(tmpDir, "fog_test.go")
+	if err := os.WriteFile(testPath, []byte(testSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(tmpDir, "testquery.db")
+	mutDir := filepath.Join(tmpDir, "mut")
+
+	config := Config{
+		MutationDir: mutDir,
+		Mutators: []mutator.Mutator{
+			&mutator.ComparisonMutator{},
+			&mutator.ConditionalsBoundaryMutator{},
+			&mutator.BooleanMutator{},
+		},
+		Workers: 2,
+		Timeout: 5 * time.Second,
+		DBPath:  dbPath,
+	}
+
+	report, err := Run([]string{srcPath}, config)
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	// Verify 0 uncovered mutations (all switch case conditions are covered!)
+	if report.Uncovered != 0 {
+		t.Errorf("expected 0 uncovered mutations on switch/case clauses, got %d", report.Uncovered)
+	}
+
+	// Verify 2 BooleanMutator mutations on `a && b && c` + 6 comparison/boundary mutations on the 3 switch cases = 8 total
+	if report.Total != 8 {
+		t.Errorf("expected 8 total mutations (6 switch case + 2 chained bool), got %d", report.Total)
+	}
+
+	sqlDB, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	// Verify parent container "TestClassifyFogIndex" is pruned from selene.killed_by
+	rows, err := sqlDB.Query("SELECT id, file, package, function_name, killed_by FROM selene WHERE status = 'killed'")
+	if err != nil {
+		t.Fatalf("query selene failed: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var id, file, pkg, fnName, killedBy string
+		if err := rows.Scan(&id, &file, &pkg, &fnName, &killedBy); err != nil {
+			t.Fatalf("scan selene row failed: %v", err)
+		}
+		if file != "fog.go" {
+			t.Errorf("expected workspace-relative file 'fog.go', got %q", file)
+		}
+		if pkg != "example.com/fogtest" {
+			t.Errorf("expected package 'example.com/fogtest', got %q", pkg)
+		}
+		if fnName != "ClassifyFogIndex" && fnName != "ChainedBool" {
+			t.Errorf("expected function_name ClassifyFogIndex or ChainedBool, got %q", fnName)
+		}
+		for part := range strings.SplitSeq(killedBy, ",") {
+			if part == "TestClassifyFogIndex" {
+				t.Errorf("parent container TestClassifyFogIndex should be pruned from killed_by, got %q for %s", killedBy, id)
+			}
+		}
 	}
 }
