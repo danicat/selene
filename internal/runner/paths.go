@@ -280,8 +280,23 @@ func resolvePackagePattern(pattern string, trackers map[string]*pkgTracker, trac
 	return nil
 }
 
+func validateGoListPattern(pattern string) error {
+	if strings.HasPrefix(pattern, "-") {
+		return fmt.Errorf("invalid package pattern %q: package patterns must not start with '-'", pattern)
+	}
+	for _, r := range pattern {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid package pattern %q: contains control characters", pattern)
+		}
+	}
+	return nil
+}
+
 func runGoList(workDir, pattern string) ([]*goListPackage, error) {
-	cmd := exec.Command("go", "list", "-json", pattern)
+	if err := validateGoListPattern(pattern); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command("go", "list", "-json", "--", pattern)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

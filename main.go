@@ -91,7 +91,7 @@ func main() {
 		mutationDir = tmpDir
 		defer func() { _ = os.RemoveAll(tmpDir) }()
 	}
-	if err := os.MkdirAll(mutationDir, os.ModePerm); err != nil {
+	if err := os.MkdirAll(mutationDir, 0o700); err != nil {
 		log.Fatalf("failed to create mutation directory: %s", err)
 	}
 	if verbose {
