@@ -881,18 +881,26 @@ func runGoTest(ctx context.Context, pkgDir, overlay, runFilter string) ([]TestEv
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = pkgDir
 	configureProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		return killProcessGroup(cmd)
-	}
 
-	out, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
+	var out []byte
+	var err error
+
+	done := make(chan error, 1)
+	go func() {
+		out, err = cmd.CombinedOutput()
+		done <- err
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = killProcessGroup(cmd)
 		return nil, ctx.Err()
+	case <-done:
+		if err != nil && len(out) == 0 {
+			return nil, err
+		}
+		return parseGoTestOutput(out)
 	}
-	if err != nil && len(out) == 0 {
-		return nil, err
-	}
-	return parseGoTestOutput(out)
 }
 
 func parseGoTestOutput(testOutput []byte) ([]TestEvent, error) {
