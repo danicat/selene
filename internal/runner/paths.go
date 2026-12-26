@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // PackageTarget represents a resolved Go package and its source files.
@@ -65,10 +66,10 @@ func ResolveTargets(patterns []string) ([]PackageTarget, []string, error) {
 	var trackerOrder []*pkgTracker
 
 	for _, pattern := range patterns {
-		pattern = strings.TrimSpace(pattern)
-		if pattern == "" {
-			return nil, nil, fmt.Errorf("empty pattern provided")
+		if err := validateGoListPattern(pattern); err != nil {
+			return nil, nil, err
 		}
+		pattern = strings.TrimSpace(pattern)
 
 		if isSingleGoFile(pattern) {
 			if err := resolveSingleFile(pattern, trackers, &trackerOrder); err != nil {
@@ -280,8 +281,27 @@ func resolvePackagePattern(pattern string, trackers map[string]*pkgTracker, trac
 	return nil
 }
 
+func validateGoListPattern(pattern string) error {
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" {
+		return fmt.Errorf("invalid go list pattern: empty pattern")
+	}
+	if strings.HasPrefix(pattern, "-") || strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("invalid go list pattern %q: must not start with '-'", pattern)
+	}
+	for _, r := range pattern {
+		if r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("invalid go list pattern %q: must not contain control characters", pattern)
+		}
+	}
+	return nil
+}
+
 func runGoList(workDir, pattern string) ([]*goListPackage, error) {
-	cmd := exec.Command("go", "list", "-json", pattern)
+	if err := validateGoListPattern(pattern); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command("go", "list", "-json", "--", pattern)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

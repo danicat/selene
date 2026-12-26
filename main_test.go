@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -276,4 +277,82 @@ func TestCLI_EndToEnd_TimeboxFlag(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error for invalid duration, got nil")
 	}
+}
+
+func TestEnsureMutationDir_Permissions(t *testing.T) {
+	t.Run("explicit nested path uses 0700", func(t *testing.T) {
+		parent := filepath.Join(t.TempDir(), "custom-parent")
+		target := filepath.Join(parent, "mutations")
+
+		dir, cleanup, err := ensureMutationDir(target)
+		if err != nil {
+			t.Fatalf("ensureMutationDir(%q) failed: %v", target, err)
+		}
+		defer cleanup()
+
+		if dir != target {
+			t.Fatalf("got dir %q, want %q", dir, target)
+		}
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX directory permission bits are not enforced on Windows")
+		}
+		for _, p := range []string{parent, target} {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("failed to stat %s: %v", p, err)
+			}
+			if got := info.Mode().Perm(); got != 0o700 {
+				t.Errorf("directory %s mode = %04o, want 0700", p, got)
+			}
+		}
+	})
+
+	t.Run("GOMUTATION env uses 0700", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "env-mutations")
+		t.Setenv(GOMUTATION, target)
+
+		dir, cleanup, err := ensureMutationDir("")
+		if err != nil {
+			t.Fatalf("ensureMutationDir(\"\") with GOMUTATION failed: %v", err)
+		}
+		defer cleanup()
+
+		if dir != target {
+			t.Fatalf("got dir %q, want %q", dir, target)
+		}
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX directory permission bits are not enforced on Windows")
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("failed to stat %s: %v", dir, err)
+		}
+		if got := info.Mode().Perm(); got != 0o700 {
+			t.Errorf("directory %s mode = %04o, want 0700", dir, got)
+		}
+	})
+
+	t.Run("default temp dir uses 0700 and cleans up", func(t *testing.T) {
+		t.Setenv(GOMUTATION, "")
+
+		dir, cleanup, err := ensureMutationDir("")
+		if err != nil {
+			t.Fatalf("ensureMutationDir(\"\") failed: %v", err)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			cleanup()
+			t.Fatalf("failed to stat %s: %v", dir, err)
+		}
+		if runtime.GOOS != "windows" {
+			if got := info.Mode().Perm(); got != 0o700 {
+				cleanup()
+				t.Errorf("temp dir %s mode = %04o, want 0700", dir, got)
+			}
+		}
+		cleanup()
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("expected cleanup to remove temp dir %s", dir)
+		}
+	})
 }

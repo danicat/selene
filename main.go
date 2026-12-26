@@ -27,7 +27,27 @@ import (
 
 var version = "dev"
 
-const GOMUTATION = "GOMUTATION"
+const (
+	GOMUTATION      = "GOMUTATION"
+	mutationDirPerm = 0o700
+)
+
+func ensureMutationDir(mutationDir string) (string, func(), error) {
+	if mutationDir == "" {
+		mutationDir = os.Getenv(GOMUTATION)
+	}
+	if mutationDir == "" {
+		tmpDir, err := os.MkdirTemp("", "mutation")
+		if err != nil {
+			return "", nil, err
+		}
+		return tmpDir, func() { _ = os.RemoveAll(tmpDir) }, nil
+	}
+	if err := os.MkdirAll(mutationDir, mutationDirPerm); err != nil {
+		return "", nil, fmt.Errorf("failed to create mutation directory: %w", err)
+	}
+	return mutationDir, func() {}, nil
+}
 
 func usage() {
 	fmt.Printf("Selene %s - Fast, Database-Driven Mutation Testing for Go\n\n", version)
@@ -80,20 +100,11 @@ func main() {
 	}
 
 	// Setup mutation directory
-	if mutationDir == "" {
-		mutationDir = os.Getenv(GOMUTATION)
+	mutationDir, cleanupMutationDir, err := ensureMutationDir(mutationDir)
+	if err != nil {
+		log.Fatalln(err)
 	}
-	if mutationDir == "" {
-		tmpDir, err := os.MkdirTemp("", "mutation")
-		if err != nil {
-			log.Fatalln(err)
-		}
-		mutationDir = tmpDir
-		defer func() { _ = os.RemoveAll(tmpDir) }()
-	}
-	if err := os.MkdirAll(mutationDir, os.ModePerm); err != nil {
-		log.Fatalf("failed to create mutation directory: %s", err)
-	}
+	defer cleanupMutationDir()
 	if verbose {
 		log.Printf("mutation directory: %s", mutationDir)
 	}

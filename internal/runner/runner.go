@@ -38,6 +38,8 @@ import (
 	"github.com/danicat/selene/internal/mutator"
 )
 
+const mutationDirPerm = 0o700
+
 type TestEvent struct {
 	Time    time.Time
 	Action  string
@@ -407,7 +409,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 		config.MutationDir = tmpDir
 		defer func() { _ = os.RemoveAll(tmpDir) }()
 	} else {
-		if err := os.MkdirAll(config.MutationDir, 0755); err != nil {
+		if err := os.MkdirAll(config.MutationDir, mutationDirPerm); err != nil {
 			return nil, fmt.Errorf("failed to create mutation dir: %w", err)
 		}
 	}
@@ -615,7 +617,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 		go func(workerID int) {
 			defer wg.Done()
 			workerDir := filepath.Join(config.MutationDir, fmt.Sprintf("worker-%d", workerID))
-			if err := os.MkdirAll(workerDir, 0755); err != nil {
+			if err := os.MkdirAll(workerDir, mutationDirPerm); err != nil {
 				log.Printf("worker %d failed to create dir: %v", workerID, err)
 				return
 			}
