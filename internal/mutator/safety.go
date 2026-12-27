@@ -18,10 +18,13 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"path"
+	"strconv"
 )
 
-// DestructiveSinks defines package-qualified function names that perform destructive operations.
-var DestructiveSinks = map[string]map[string]bool{
+// destructiveSinks maps standard library import paths to function names that
+// perform destructive or filesystem-mutating operations.
+var destructiveSinks = map[string]map[string]bool{
 	"os": {
 		"RemoveAll": true,
 		"Remove":    true,
@@ -29,8 +32,13 @@ var DestructiveSinks = map[string]map[string]bool{
 		"Chmod":     true,
 		"Chown":     true,
 		"Exit":      true,
+		"WriteFile": true,
+		"Create":    true,
+		"Rename":    true,
+		"Symlink":   true,
+		"OpenFile":  true,
 	},
-	"exec": {
+	"os/exec": {
 		"Command":        true,
 		"CommandContext": true,
 	},
@@ -42,9 +50,34 @@ var DestructiveSinks = map[string]map[string]bool{
 	},
 }
 
-// IsDestructiveCall checks if an AST CallExpr calls a known destructive sink.
-// Returns true and the formatted sink name (e.g., "os.RemoveAll").
-func IsDestructiveCall(call *ast.CallExpr) (bool, string) {
+// buildImportAliasMap resolves local package identifiers (including explicit
+// import aliases such as `o "os"` or `osexec "os/exec"`) to their stdlib import path.
+func buildImportAliasMap(file *ast.File) map[string]string {
+	aliases := make(map[string]string)
+	for _, imp := range file.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if _, ok := destructiveSinks[importPath]; !ok {
+			continue
+		}
+		localName := path.Base(importPath)
+		if imp.Name != nil {
+			if imp.Name.Name == "_" || imp.Name.Name == "." {
+				continue
+			}
+			localName = imp.Name.Name
+		}
+		aliases[localName] = importPath
+	}
+	return aliases
+}
+
+func isDestructiveCall(call *ast.CallExpr, aliases map[string]string) (bool, string) {
 	if call == nil {
 		return false, ""
 	}
@@ -57,15 +90,17 @@ func IsDestructiveCall(call *ast.CallExpr) (bool, string) {
 		return false, ""
 	}
 
-	pkgSinks, exists := DestructiveSinks[ident.Name]
-	if exists && pkgSinks[sel.Sel.Name] {
-		return true, fmt.Sprintf("%s.%s", ident.Name, sel.Sel.Name)
+	importPath, exists := aliases[ident.Name]
+	if !exists {
+		return false, ""
+	}
+	if destructiveSinks[importPath][sel.Sel.Name] {
+		return true, fmt.Sprintf("%s.%s", path.Base(importPath), sel.Sel.Name)
 	}
 	return false, ""
 }
 
-// ContainsDestructiveCall inspects a statement or block to determine if it executes a destructive call.
-func ContainsDestructiveCall(n ast.Node) (bool, string) {
+func containsDestructiveCall(n ast.Node, aliases map[string]string) (bool, string) {
 	if n == nil {
 		return false, ""
 	}
@@ -77,7 +112,7 @@ func ContainsDestructiveCall(n ast.Node) (bool, string) {
 			return false
 		}
 		if call, ok := node.(*ast.CallExpr); ok {
-			if isDest, name := IsDestructiveCall(call); isDest {
+			if isDest, name := isDestructiveCall(call, aliases); isDest {
 				found = true
 				sinkName = name
 				return false
@@ -89,43 +124,82 @@ func ContainsDestructiveCall(n ast.Node) (bool, string) {
 	return found, sinkName
 }
 
-// BuildDestructiveExclusionSet automatically scans an AST file and identifies all AST nodes
-// that are arguments or conditional safety guards to destructive sinks, ensuring zero host damage out-of-the-box.
+// blockTerminates reports whether block ends with a control-flow exit
+// (return, branch, panic, or os.Exit), making a wrapping if-condition an
+// early-return guard for subsequent sibling statements.
+func blockTerminates(block *ast.BlockStmt, aliases map[string]string) bool {
+	if block == nil || len(block.List) == 0 {
+		return false
+	}
+	switch stmt := block.List[len(block.List)-1].(type) {
+	case *ast.ReturnStmt, *ast.BranchStmt:
+		return true
+	case *ast.ExprStmt:
+		call, ok := stmt.X.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "panic" {
+			return true
+		}
+		if isDest, sink := isDestructiveCall(call, aliases); isDest && sink == "os.Exit" {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildDestructiveExclusionSet scans an AST file and returns all AST nodes
+// that are arguments or safety guards (wrapping if/else or early-return sibling
+// guards) protecting destructive stdlib calls, resolving Go import aliases accurately.
 func BuildDestructiveExclusionSet(file *ast.File, _ *token.FileSet) map[ast.Node]string {
 	exclusions := make(map[ast.Node]string)
 	if file == nil {
 		return exclusions
 	}
 
-	ast.Inspect(file, func(n ast.Node) bool {
-		if n == nil {
-			return true
-		}
+	aliases := buildImportAliasMap(file)
+	if len(aliases) == 0 {
+		return exclusions
+	}
 
+	inspectStmtList := func(stmts []ast.Stmt) {
+		var trailingSink string
+		for i := len(stmts) - 1; i >= 0; i-- {
+			if ifStmt, ok := stmts[i].(*ast.IfStmt); ok && trailingSink != "" && blockTerminates(ifStmt.Body, aliases) {
+				markNodeAndChildren(ifStmt.Cond, fmt.Sprintf("early-return guard for %s", trailingSink), exclusions)
+			}
+			if containsDest, sink := containsDestructiveCall(stmts[i], aliases); containsDest {
+				trailingSink = sink
+			}
+		}
+	}
+
+	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.CallExpr:
-			// A. Protect arguments to destructive calls: os.RemoveAll(arg), exec.Command(...)
-			if isDest, sink := IsDestructiveCall(node); isDest {
+			if isDest, sink := isDestructiveCall(node, aliases); isDest {
 				reason := fmt.Sprintf("argument to %s", sink)
 				for _, arg := range node.Args {
 					markNodeAndChildren(arg, reason, exclusions)
 				}
 			}
-
 		case *ast.IfStmt:
-			// B. Protect conditional guards wrapping destructive blocks
-			if containsDest, sink := ContainsDestructiveCall(node.Body); containsDest {
-				reason := fmt.Sprintf("guard for %s in if-block", sink)
-				markNodeAndChildren(node.Cond, reason, exclusions)
+			if containsDest, sink := containsDestructiveCall(node.Body, aliases); containsDest {
+				markNodeAndChildren(node.Cond, fmt.Sprintf("guard for %s in if-block", sink), exclusions)
 			}
 			if node.Else != nil {
-				if containsDest, sink := ContainsDestructiveCall(node.Else); containsDest {
-					reason := fmt.Sprintf("guard for %s in else-block", sink)
-					markNodeAndChildren(node.Cond, reason, exclusions)
+				if containsDest, sink := containsDestructiveCall(node.Else, aliases); containsDest {
+					markNodeAndChildren(node.Cond, fmt.Sprintf("guard for %s in else-block", sink), exclusions)
 				}
 			}
+		case *ast.BlockStmt:
+			inspectStmtList(node.List)
+		case *ast.CaseClause:
+			inspectStmtList(node.Body)
+		case *ast.CommClause:
+			inspectStmtList(node.Body)
 		}
-
 		return true
 	})
 

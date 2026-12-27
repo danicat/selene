@@ -111,3 +111,149 @@ func SafeDelete(path string) {
 		t.Fatalf("expected comparison mutations guarding os.Remove to be excluded")
 	}
 }
+
+func TestBuildDestructiveExclusionSet_AliasedImportsAndWriteSinks(t *testing.T) {
+	src := `package test
+
+import (
+	o "os"
+	osexec "os/exec"
+	sys "syscall"
+)
+
+func Apply(dir, src, dst string) error {
+	_ = o.WriteFile(dst, []byte("payload"), 0o600)
+	_, _ = o.Create(dir + "/new.txt")
+	_ = o.Rename(src, dst)
+	_ = o.Symlink(src, dst)
+	_, _ = o.OpenFile(dst, o.O_CREATE|o.O_WRONLY, 0o600)
+	_ = osexec.Command("sh", "-c", "echo hi")
+	_ = sys.Unlink(dst)
+	return nil
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "aliased.go", src, 0)
+	if err != nil {
+		t.Fatalf("failed to parse: %v", err)
+	}
+
+	aliases := buildImportAliasMap(file)
+	if aliases["o"] != "os" || aliases["osexec"] != "os/exec" || aliases["sys"] != "syscall" {
+		t.Fatalf("unexpected alias map: %+v", aliases)
+	}
+
+	exclusions := BuildDestructiveExclusionSet(file, fset)
+	expectedSinks := map[string]bool{
+		"os.WriteFile":   false,
+		"os.Create":      false,
+		"os.Rename":      false,
+		"os.Symlink":     false,
+		"os.OpenFile":    false,
+		"exec.Command":   false,
+		"syscall.Unlink": false,
+	}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if isDest, sink := isDestructiveCall(call, aliases); isDest {
+				if _, tracked := expectedSinks[sink]; tracked {
+					expectedSinks[sink] = true
+				}
+				for _, arg := range call.Args {
+					if _, excluded := exclusions[arg]; !excluded {
+						t.Errorf("expected argument to aliased sink %s to be excluded", sink)
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	for sink, seen := range expectedSinks {
+		if !seen {
+			t.Errorf("expected aliased sink %s to be detected", sink)
+		}
+	}
+}
+
+func TestBuildDestructiveExclusionSet_EarlyReturnSiblingGuard(t *testing.T) {
+	src := `package test
+
+import (
+	"errors"
+	o "os"
+)
+
+func Purge(dir string, verbose bool) error {
+	if verbose {
+		_ = "logging"
+	}
+	if dir == "/" || dir == "" {
+		return errors.New("refusing unsafe path")
+	}
+	return o.RemoveAll(dir)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "early_guard.go", src, 0)
+	if err != nil {
+		t.Fatalf("failed to parse: %v", err)
+	}
+
+	exclusions := BuildDestructiveExclusionSet(file, fset)
+	compMut := &ComparisonMutator{}
+
+	var compTotal, compExcluded int
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			return true
+		}
+		for range compMut.Check(n) {
+			compTotal++
+			if reason, ok := exclusions[n]; ok && reason == "early-return guard for os.RemoveAll" {
+				compExcluded++
+			}
+		}
+		return true
+	})
+
+	if compTotal != 2 {
+		t.Fatalf("expected 2 comparison mutations in early-return guard, got %d", compTotal)
+	}
+	if compExcluded != 2 {
+		t.Fatalf("expected both comparison mutations in early-return guard to be excluded, got %d", compExcluded)
+	}
+
+	// Non-terminating `if verbose` block before the guard must NOT be excluded.
+	ast.Inspect(file, func(n ast.Node) bool {
+		if ifStmt, ok := n.(*ast.IfStmt); ok {
+			if id, ok := ifStmt.Cond.(*ast.Ident); ok && id.Name == "verbose" {
+				if reason, excluded := exclusions[id]; excluded {
+					t.Errorf("non-terminating if condition 'verbose' should not be excluded, got reason %q", reason)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func TestBuildDestructiveExclusionSet_IgnoresNonStdlibShadowPackage(t *testing.T) {
+	src := `package test
+
+import os "example.com/custom/os"
+
+func Touch(p string) {
+	os.RemoveAll(p)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "shadow.go", src, 0)
+	if err != nil {
+		t.Fatalf("failed to parse: %v", err)
+	}
+
+	if exclusions := BuildDestructiveExclusionSet(file, fset); len(exclusions) != 0 {
+		t.Errorf("expected zero exclusions for non-stdlib package shadowing 'os', got %d", len(exclusions))
+	}
+}

@@ -1,0 +1,21 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - gosec
+  settings:
+    gosec:
+      excludes:
+        # Selene intentionally invokes `go list`/`go test` and opens user-specified source/coverage files,
+        # uses deterministic seeded math/rand for mutant shuffling, and creates user-configured mutation dirs.
+        - G204
+        - G304
+        - G404
+        - G703
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G306:"
