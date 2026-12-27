@@ -67,24 +67,25 @@ selene --db testquery.db -workers 8 ./...
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `-version` | `bool` | `false` | Print version and exit. |
 | `-workers` | `int` | `runtime.NumCPU()` | Number of parallel worker goroutines executing mutations concurrently. |
 | `-timeout` | `duration` | `10s` | Maximum time allowed for a single mutant test run (e.g. `5s`, `500ms`). Mutants exceeding this are classified as `timeout` (killed). |
-| `-timebox` | `duration` | `""` | Maximum total duration for the entire mutation testing run (e.g. `5m`, `30s`). Halts when elapsed. |
-| `--db` | `string` | `""` | Path to SQLite database (e.g. `testquery.db`) to persist mutation outcomes, test statistics, and diagnostic views. |
-| `-v` | `bool` | `false` | Enable verbose logging (mutations generated, line positions, killed status, covering tests). |
-| `-json` | `bool` | `false` | Output results in structured JSON format for CI/CD pipelines. |
-| `-output`, `--mutation-dir` | `string` | OS Temp Dir | Directory to store temporary mutated overlay files (can also be set via `GOMUTATION` env). |
-| `-seed` | `int64` | Timestamp | Deterministic seed for randomization. |
+| `-timebox` | `duration` | `0s` | Total duration time for mutation testing to run (e.g. `5m`, `30s`). `0s` disables the timebox. |
+| `-db` | `string` | `""` | Path to SQLite database (e.g. `testquery.db`) to store mutation outcomes, test metrics, and diagnostic views. |
+| `-v` | `bool` | `false` | Enable verbose output (mutations generated, line positions, killed status, covering tests). |
+| `-json` | `bool` | `false` | Output results in JSON format for CI/CD pipelines. |
+| `-output` | `string` | OS Temp Dir | Directory to store mutated overlay files (can also be set via the `GOMUTATION` environment variable). |
+| `-seed` | `int64` | Random | Seed for randomization (defaults to current Unix nanoseconds when `0`). |
 | `-shuffle` | `bool` | `false` | Enable randomization of file and mutant processing order. |
 
 ---
 
 ## 🧬 Supported Mutator Classes
 
-Selene includes 8 AST mutator classes implemented in [`internal/mutator`](file:///Users/petruzalek/projects/selene/internal/mutator):
+Selene registers 11 AST mutators in `runner.DefaultMutators()` implemented in [`internal/mutator`](internal/mutator):
 
-### 1. [`ReverseIfCond`](file:///Users/petruzalek/projects/selene/internal/mutator/reverse_if_cond.go)
-Reverses boolean expressions in `if` statements.
+### 1. [`ReverseIfCond`](internal/mutator/reverse_if_cond.go)
+Negates boolean expressions in `if` statements.
 ```go
 // Original
 if x > 0 { ... }
@@ -92,7 +93,7 @@ if x > 0 { ... }
 if !(x > 0) { ... }
 ```
 
-### 2. [`ArithmeticMutator` / `SwapArithmetic`](file:///Users/petruzalek/projects/selene/internal/mutator/expression.go)
+### 2. [`ArithmeticMutator`](internal/mutator/expression.go)
 Swaps binary arithmetic operators:
 * `+` $\longleftrightarrow$ `-`
 * `*` $\longleftrightarrow$ `/`
@@ -103,7 +104,7 @@ total := price + tax
 total := price - tax
 ```
 
-### 3. [`ComparisonMutator`](file:///Users/petruzalek/projects/selene/internal/mutator/expression.go)
+### 3. [`ComparisonMutator`](internal/mutator/expression.go)
 Inverts standard comparison operators:
 * `==` $\longleftrightarrow$ `!=`
 * `<` $\longleftrightarrow$ `>=`
@@ -115,7 +116,7 @@ if count == expected { ... }
 if count != expected { ... }
 ```
 
-### 4. [`BooleanMutator`](file:///Users/petruzalek/projects/selene/internal/mutator/expression.go)
+### 4. [`BooleanMutator`](internal/mutator/expression.go)
 Swaps logical operators:
 * `&&` $\longleftrightarrow$ `||`
 ```go
@@ -125,7 +126,7 @@ if isValid && isAuthorized { ... }
 if isValid || isAuthorized { ... }
 ```
 
-### 5. [`ConditionalsBoundaryMutator`](file:///Users/petruzalek/projects/selene/internal/mutator/boundary_incdec.go)
+### 5. [`ConditionalsBoundaryMutator`](internal/mutator/boundary_incdec.go)
 Relaxes or tightens relational boundary checks:
 * `<` $\longleftrightarrow$ `<=`
 * `>` $\longleftrightarrow$ `>=`
@@ -136,7 +137,7 @@ if index < len(items) { ... }
 if index <= len(items) { ... }
 ```
 
-### 6. [`IncrementDecrementMutator`](file:///Users/petruzalek/projects/selene/internal/mutator/boundary_incdec.go)
+### 6. [`IncrementDecrementMutator`](internal/mutator/boundary_incdec.go)
 Swaps increment and decrement unary statements:
 * `++` $\longleftrightarrow$ `--`
 ```go
@@ -146,11 +147,9 @@ counter++
 counter--
 ```
 
-### 7. `LiteralMutator`
-Mutates boolean, numeric, and string literals:
+### 7. [`BooleanLiteralMutator`](internal/mutator/literals.go)
+Flips boolean literals:
 * `true` $\longleftrightarrow$ `false`
-* `0` $\longleftrightarrow$ `1` (or $n \pm 1$)
-* `""` $\longleftrightarrow$ `"mutated"`
 ```go
 // Original
 const enabled = true
@@ -158,15 +157,49 @@ const enabled = true
 const enabled = false
 ```
 
-### 8. `AssignmentMutator`
+### 8. [`IntegerLiteralMutator`](internal/mutator/literals.go)
+Mutates integer literals:
+* `0` $\longrightarrow$ `1`
+* non-zero $\longrightarrow$ `0`
+```go
+// Original
+retries := 3
+// Mutated
+retries := 0
+```
+
+### 9. [`StringLiteralMutator`](internal/mutator/literals.go)
+Mutates string literals:
+* `""` / `` `` `` $\longrightarrow$ `"selene_mutated"`
+* non-empty $\longrightarrow$ `""`
+```go
+// Original
+label := "ready"
+// Mutated
+label := ""
+```
+
+### 10. [`AssignmentMutator`](internal/mutator/assignment.go)
 Mutates compound assignment operators:
-* `+=` $\longleftrightarrow$ `-=`
-* `*=` $\longleftrightarrow$ `/=`
+* `+=` $\longleftrightarrow$ `-=`, `*=` $\longleftrightarrow$ `/=`
+* `&=` $\longleftrightarrow$ `|=`, `^=` $\longrightarrow$ `&=`
+* `<<=` $\longleftrightarrow$ `>>=`, `&^=` $\longrightarrow$ `&=`
 ```go
 // Original
 balance += deposit
 // Mutated
 balance -= deposit
+```
+
+### 11. [`BitwiseMutator`](internal/mutator/assignment.go)
+Mutates binary bitwise operators:
+* `&` $\longleftrightarrow$ `|`, `^` $\longrightarrow$ `&`
+* `<<` $\longleftrightarrow$ `>>`, `&^` $\longrightarrow$ `&`
+```go
+// Original
+mask := flags & readBit
+// Mutated
+mask := flags | readBit
 ```
 
 ---
