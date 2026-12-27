@@ -16,9 +16,9 @@ package runner
 
 import (
 	"bufio"
-	"path/filepath"
-
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -47,37 +47,67 @@ func LoadCoverage(filename string) (*Coverage, error) {
 
 	cov := &Coverage{Blocks: make(map[string][]Block)}
 	scanner := bufio.NewScanner(f)
+	lineNum := 0
 	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "mode:") {
+		lineNum++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "mode:") {
 			continue
 		}
 		// Format: name.go:line.col,line.col numStmt count
-		parts := strings.Split(line, ":")
-		if len(parts) != 2 {
-			continue
+		colonIdx := strings.LastIndex(line, ":")
+		if colonIdx <= 0 {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): missing file separator", lineNum, line)
 		}
-		file := parts[0]
-		rest := parts[1]
+		file := strings.TrimSpace(line[:colonIdx])
+		rest := line[colonIdx+1:]
+		if file == "" {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): empty file path", lineNum, line)
+		}
 
 		fields := strings.Fields(rest)
 		if len(fields) != 3 {
-			continue
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): expected 3 fields, got %d", lineNum, line, len(fields))
 		}
 
 		rangeParts := strings.Split(fields[0], ",")
 		if len(rangeParts) != 2 {
-			continue
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): expected start,end range", lineNum, line)
 		}
 
 		startParts := strings.Split(rangeParts[0], ".")
 		endParts := strings.Split(rangeParts[1], ".")
+		if len(startParts) != 2 || len(endParts) != 2 {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): expected line.col coordinates", lineNum, line)
+		}
 
-		startLine, _ := strconv.Atoi(startParts[0])
-		startCol, _ := strconv.Atoi(startParts[1])
-		endLine, _ := strconv.Atoi(endParts[0])
-		endCol, _ := strconv.Atoi(endParts[1])
-		count, _ := strconv.Atoi(fields[2])
+		startLine, err := strconv.Atoi(startParts[0])
+		if err != nil {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): invalid start line: %w", lineNum, line, err)
+		}
+		startCol, err := strconv.Atoi(startParts[1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): invalid start col: %w", lineNum, line, err)
+		}
+		endLine, err := strconv.Atoi(endParts[0])
+		if err != nil {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): invalid end line: %w", lineNum, line, err)
+		}
+		endCol, err := strconv.Atoi(endParts[1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): invalid end col: %w", lineNum, line, err)
+		}
+		numStmt, err := strconv.Atoi(fields[1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): invalid statement count: %w", lineNum, line, err)
+		}
+		count, err := strconv.Atoi(fields[2])
+		if err != nil {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): invalid execution count: %w", lineNum, line, err)
+		}
+		if startLine <= 0 || startCol <= 0 || endLine <= 0 || endCol <= 0 || endLine < startLine || numStmt < 0 || count < 0 {
+			return nil, fmt.Errorf("invalid coverage profile line %d (%q): out-of-range coordinates or counts", lineNum, line)
+		}
 
 		if count > 0 {
 			cov.Blocks[file] = append(cov.Blocks[file], Block{
@@ -90,7 +120,10 @@ func LoadCoverage(filename string) (*Coverage, error) {
 		}
 	}
 
-	return cov, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return cov, nil
 }
 
 // IsCovered checks if a position is covered.

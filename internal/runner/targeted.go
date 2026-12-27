@@ -340,16 +340,13 @@ func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers in
 						}
 					}
 
-					cov, err := LoadCoverage(covFile)
-					_ = os.Remove(covFile)
-					if err != nil {
-						continue
-					}
-
-					for file, blocks := range cov.Blocks {
-						for _, b := range blocks {
-							index.AddCoverage(file, b.StartLine, b.EndLine, job.testName)
+					if err := indexCoverageFile(index, covFile, job.testName, target.Dir); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
 						}
+						errMu.Unlock()
+						return
 					}
 				}
 			}()
@@ -362,4 +359,18 @@ func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers in
 	}
 
 	return index, nil
+}
+
+func indexCoverageFile(index *MemoryTestIndex, covFile, testName, pkgDir string) error {
+	cov, err := LoadCoverage(covFile)
+	_ = os.Remove(covFile)
+	if err != nil {
+		return fmt.Errorf("failed to load coverage profile for test %q in %s: %w", testName, pkgDir, err)
+	}
+	for file, blocks := range cov.Blocks {
+		for _, b := range blocks {
+			index.AddCoverage(file, b.StartLine, b.EndLine, testName)
+		}
+	}
+	return nil
 }

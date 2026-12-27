@@ -110,8 +110,11 @@ CREATE VIEW selene_summary AS
     FROM selene;
 `
 
-// migrateLegacySchema drops legacy selene/selene_tests tables if they predate the
-// package, function_name, and composite primary key schema.
+const dbDirPerm = 0o700
+
+// migrateLegacySchema checks whether an existing selene table predates the
+// package, function_name, and composite primary key schema and fails fast
+// with an actionable error instead of silently dropping data.
 func migrateLegacySchema(db *sql.DB) error {
 	rows, err := db.Query("PRAGMA table_info(selene)")
 	if err != nil {
@@ -131,12 +134,16 @@ func migrateLegacySchema(db *sql.DB) error {
 			hasFuncName = true
 		}
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 
 	if hasTable && !hasFuncName {
-		if _, err := db.Exec("DROP TABLE IF EXISTS selene; DROP TABLE IF EXISTS selene_tests;"); err != nil {
-			return err
-		}
+		return fmt.Errorf("legacy selene schema detected (table 'selene' is missing required column 'function_name'): back up or remove the legacy database before re-running")
 	}
 	return nil
 }
@@ -146,7 +153,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
 		dir := filepath.Dir(dbPath)
 		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0755); err != nil {
+			if err := os.MkdirAll(dir, dbDirPerm); err != nil {
 				return nil, fmt.Errorf("failed to create directory for database: %w", err)
 			}
 		}
@@ -173,6 +180,10 @@ func InitDB(dbPath string) (*sql.DB, error) {
 // WriteResults inserts mutation records, test records, and selene_kills inside a single SQLite transaction.
 // It uses strict INSERT INTO (without OR REPLACE) so primary key collisions fail fast.
 func WriteResults(db *sql.DB, mutations []MutationRecord, tests []TestRecord) error {
+	return writeResults(db, false, mutations, tests)
+}
+
+func writeResults(db *sql.DB, clearExisting bool, mutations []MutationRecord, tests []TestRecord) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -180,6 +191,12 @@ func WriteResults(db *sql.DB, mutations []MutationRecord, tests []TestRecord) er
 	defer func() {
 		_ = tx.Rollback()
 	}()
+
+	if clearExisting {
+		if _, err := tx.Exec("DELETE FROM selene_kills; DELETE FROM selene_tests; DELETE FROM selene;"); err != nil {
+			return fmt.Errorf("failed to clear existing selene results: %w", err)
+		}
+	}
 
 	type killKey struct {
 		mutantID string
@@ -273,8 +290,8 @@ func WriteResults(db *sql.DB, mutations []MutationRecord, tests []TestRecord) er
 	return nil
 }
 
-// SaveResultsToDB opens the SQLite database at dbPath, clears previous Selene session rows,
-// executes the batch insert, and closes the database.
+// SaveResultsToDB opens the SQLite database at dbPath, atomically clears previous Selene session rows
+// and inserts the new batch inside a single transaction, then closes the database.
 func SaveResultsToDB(dbPath string, mutations []MutationRecord, tests []TestRecord) error {
 	db, err := InitDB(dbPath)
 	if err != nil {
@@ -282,11 +299,7 @@ func SaveResultsToDB(dbPath string, mutations []MutationRecord, tests []TestReco
 	}
 	defer func() { _ = db.Close() }()
 
-	if _, err := db.Exec("DELETE FROM selene_kills; DELETE FROM selene_tests; DELETE FROM selene;"); err != nil {
-		return fmt.Errorf("failed to clear existing selene results: %w", err)
-	}
-
-	return WriteResults(db, mutations, tests)
+	return writeResults(db, true, mutations, tests)
 }
 
 // ReadAllTestsFromDB reads (package, test) rows from the TestQuery all_tests table if present in dbPath.
@@ -376,6 +389,9 @@ func QuerySurvived(db *sql.DB) ([]MutationRecord, error) {
 		r.Status = "survived"
 		records = append(records, r)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating selene_survived rows: %w", err)
+	}
 	return records, nil
 }
 
@@ -400,6 +416,9 @@ func QueryExcluded(db *sql.DB) ([]MutationRecord, error) {
 		}
 		records = append(records, r)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating selene_excluded rows: %w", err)
+	}
 	return records, nil
 }
 
@@ -419,6 +438,9 @@ func QueryZeroKillTests(db *sql.DB) ([]TestRecord, error) {
 		}
 		r.Status = "zero_kills"
 		records = append(records, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating selene_zero_kill_tests rows: %w", err)
 	}
 	return records, nil
 }

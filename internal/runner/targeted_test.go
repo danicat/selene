@@ -17,7 +17,9 @@ package runner
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -215,4 +217,51 @@ func TestBuildCoverageIndex(t *testing.T) {
 	if index.IsCovered(condFile, 1) {
 		t.Errorf("expected line 1 not to be covered")
 	}
+}
+
+func TestIndexCoverageFile_SurfacesLoadCoverageError(t *testing.T) {
+	t.Run("malformed profile returns error and removes temp file", func(t *testing.T) {
+		covFile := filepath.Join(t.TempDir(), "cov_bad.out")
+		if err := os.WriteFile(covFile, []byte("mode: set\nbroken.go:10,20.1 1 1\n"), 0o600); err != nil {
+			t.Fatalf("failed to write malformed profile: %v", err)
+		}
+
+		idx := NewMemoryTestIndex()
+		err := indexCoverageFile(idx, covFile, "TestBroken", "/tmp/pkg")
+		if err == nil {
+			t.Fatalf("expected error for malformed coverage profile, got nil")
+		}
+		if !strings.Contains(err.Error(), "TestBroken") {
+			t.Errorf("expected error to include test name, got: %v", err)
+		}
+		if _, statErr := os.Stat(covFile); !os.IsNotExist(statErr) {
+			t.Errorf("expected temp coverage file %s to be removed on error", covFile)
+		}
+	})
+
+	t.Run("missing profile returns error", func(t *testing.T) {
+		covFile := filepath.Join(t.TempDir(), "missing.out")
+		idx := NewMemoryTestIndex()
+		if err := indexCoverageFile(idx, covFile, "TestMissing", "/tmp/pkg"); err == nil {
+			t.Fatalf("expected error for missing coverage profile, got nil")
+		}
+	})
+
+	t.Run("valid profile indexes blocks and removes temp file", func(t *testing.T) {
+		covFile := filepath.Join(t.TempDir(), "cov_ok.out")
+		if err := os.WriteFile(covFile, []byte("mode: set\nexample.com/pkg/a.go:5.1,9.2 2 1\n"), 0o600); err != nil {
+			t.Fatalf("failed to write valid profile: %v", err)
+		}
+
+		idx := NewMemoryTestIndex()
+		if err := indexCoverageFile(idx, covFile, "TestGood", "/tmp/pkg"); err != nil {
+			t.Fatalf("indexCoverageFile failed on valid profile: %v", err)
+		}
+		if !idx.IsCovered("example.com/pkg/a.go", 7) {
+			t.Errorf("expected line 7 to be indexed as covered")
+		}
+		if _, statErr := os.Stat(covFile); !os.IsNotExist(statErr) {
+			t.Errorf("expected temp coverage file %s to be removed after indexing", covFile)
+		}
+	})
 }

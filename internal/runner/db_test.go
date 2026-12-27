@@ -19,6 +19,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -414,4 +416,218 @@ func TestQuerySummary_Empty(t *testing.T) {
 	if summary.TotalMutations != 0 || summary.Killed != 0 || summary.Survived != 0 || summary.Uncovered != 0 || summary.Timeouts != 0 {
 		t.Errorf("expected all zeros for empty db, got %+v", summary)
 	}
+}
+
+func TestSaveResultsToDB_AtomicRollbackPreservesPriorRows(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "atomic.db")
+
+	initialMuts := []MutationRecord{
+		{ID: "orig-1", Mutator: "Arithmetic", File: "calc.go", Package: "example.com/calc", FunctionName: "Add", Line: 10, Col: 5, Status: "killed", KilledBy: []string{"TestAdd"}},
+		{ID: "orig-2", Mutator: "Comparison", File: "calc.go", Package: "example.com/calc", FunctionName: "Add", Line: 12, Col: 8, Status: "survived"},
+	}
+	initialTests := []TestRecord{
+		{TestName: "TestAdd", Package: "example.com/calc", Status: "good", MutationsKilled: 1, KilledMutantIDs: []string{"orig-1"}},
+	}
+	if err := SaveResultsToDB(dbPath, initialMuts, initialTests); err != nil {
+		t.Fatalf("initial SaveResultsToDB failed: %v", err)
+	}
+
+	assertInitialIntact := func(t *testing.T) {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("failed to open db: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		var mutCount, testCount, killCount int
+		if err := db.QueryRow("SELECT COUNT(*) FROM selene WHERE id IN ('orig-1', 'orig-2')").Scan(&mutCount); err != nil {
+			t.Fatalf("count selene failed: %v", err)
+		}
+		if err := db.QueryRow("SELECT COUNT(*) FROM selene_tests WHERE test_name = 'TestAdd'").Scan(&testCount); err != nil {
+			t.Fatalf("count selene_tests failed: %v", err)
+		}
+		if err := db.QueryRow("SELECT COUNT(*) FROM selene_kills WHERE mutant_id = 'orig-1' AND test_name = 'TestAdd'").Scan(&killCount); err != nil {
+			t.Fatalf("count selene_kills failed: %v", err)
+		}
+		if mutCount != 2 || testCount != 1 || killCount != 1 {
+			t.Fatalf("prior rows were not preserved after rollback: selene=%d, selene_tests=%d, selene_kills=%d (want 2, 1, 1)", mutCount, testCount, killCount)
+		}
+	}
+
+	t.Run("duplicate mutation primary key rolls back delete", func(t *testing.T) {
+		badMuts := []MutationRecord{
+			{ID: "dup", Mutator: "Arithmetic", File: "a.go", Package: "p", FunctionName: "F", Line: 1, Col: 1, Status: "survived"},
+			{ID: "dup", Mutator: "Arithmetic", File: "a.go", Package: "p", FunctionName: "F", Line: 2, Col: 1, Status: "survived"},
+		}
+		if err := SaveResultsToDB(dbPath, badMuts, nil); err == nil {
+			t.Fatalf("expected SaveResultsToDB to fail on duplicate mutation ID")
+		}
+		assertInitialIntact(t)
+	})
+
+	t.Run("duplicate test primary key rolls back delete", func(t *testing.T) {
+		goodMuts := []MutationRecord{
+			{ID: "new-1", Mutator: "Arithmetic", File: "a.go", Package: "p", FunctionName: "F", Line: 1, Col: 1, Status: "survived"},
+		}
+		badTests := []TestRecord{
+			{TestName: "TestDup", Package: "p", Status: "zero_kills", MutationsKilled: 0},
+			{TestName: "TestDup", Package: "p", Status: "zero_kills", MutationsKilled: 0},
+		}
+		if err := SaveResultsToDB(dbPath, goodMuts, badTests); err == nil {
+			t.Fatalf("expected SaveResultsToDB to fail on duplicate test PK")
+		}
+		assertInitialIntact(t)
+	})
+}
+
+func TestInitDB_LegacySchemaFailsFastWithoutDroppingTables(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open failed: %v", err)
+	}
+	legacyDDL := `
+CREATE TABLE selene (
+	id TEXT PRIMARY KEY,
+	mutator TEXT NOT NULL,
+	file TEXT NOT NULL,
+	line INTEGER NOT NULL,
+	col INTEGER NOT NULL,
+	status TEXT NOT NULL,
+	killed_by TEXT
+);
+CREATE TABLE selene_tests (
+	test_name TEXT PRIMARY KEY,
+	status TEXT NOT NULL,
+	mutations_killed INTEGER NOT NULL
+);
+INSERT INTO selene (id, mutator, file, line, col, status, killed_by) VALUES ('legacy-1', 'Arithmetic', 'old.go', 5, 2, 'survived', '');
+INSERT INTO selene_tests (test_name, status, mutations_killed) VALUES ('TestLegacy', 'zero_kills', 0);
+`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("failed to seed legacy schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("failed to close seed db: %v", err)
+	}
+
+	db, err := InitDB(dbPath)
+	if err == nil {
+		_ = db.Close()
+		t.Fatalf("expected InitDB to fail fast on legacy schema, got nil error")
+	}
+	if !strings.Contains(err.Error(), "legacy selene schema") || !strings.Contains(err.Error(), "function_name") {
+		t.Errorf("expected actionable legacy schema error, got: %v", err)
+	}
+
+	// Verify neither legacy table was dropped or modified
+	checkDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("failed to reopen legacy db: %v", err)
+	}
+	defer func() { _ = checkDB.Close() }()
+
+	var legacyMutID, legacyTestName string
+	if err := checkDB.QueryRow("SELECT id FROM selene WHERE id = 'legacy-1'").Scan(&legacyMutID); err != nil {
+		t.Fatalf("legacy selene row was lost or dropped: %v", err)
+	}
+	if err := checkDB.QueryRow("SELECT test_name FROM selene_tests WHERE test_name = 'TestLegacy'").Scan(&legacyTestName); err != nil {
+		t.Fatalf("legacy selene_tests row was lost or dropped: %v", err)
+	}
+}
+
+func TestInitDB_DirectoryPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permission bits are not enforced on Windows")
+	}
+
+	parentDir := filepath.Join(t.TempDir(), "nested-db-dir")
+	dbPath := filepath.Join(parentDir, "selene.db")
+
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	_ = db.Close()
+
+	info, err := os.Stat(parentDir)
+	if err != nil {
+		t.Fatalf("failed to stat %s: %v", parentDir, err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Errorf("database directory %s mode = %04o, want 0700", parentDir, got)
+	}
+}
+
+func TestQueryHelpers_PropagateRowsErr(t *testing.T) {
+	t.Run("QuerySurvived", func(t *testing.T) {
+		db, err := InitDB(":memory:")
+		if err != nil {
+			t.Fatalf("InitDB failed: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		// Row 1 succeeds; row 2 raises a SQLite runtime error inside rows.Next()
+		// so db.Query succeeds and only rows.Err() surfaces the failure.
+		if _, err := db.Exec(`
+			DROP VIEW selene_survived;
+			CREATE VIEW selene_survived AS
+				SELECT 'm1' AS id, 'mut' AS mutator, 'a.go' AS file, 'pkg' AS package, 'Fn' AS function_name, 1 AS line, 1 AS col
+				UNION ALL
+				SELECT json('{bad'), 'mut', 'a.go', 'pkg', 'Fn', 2, 1;
+		`); err != nil {
+			t.Fatalf("failed to replace selene_survived view: %v", err)
+		}
+
+		if _, err := QuerySurvived(db); err == nil {
+			t.Fatalf("expected QuerySurvived to propagate rows.Err(), got nil")
+		}
+	})
+
+	t.Run("QueryExcluded", func(t *testing.T) {
+		db, err := InitDB(":memory:")
+		if err != nil {
+			t.Fatalf("InitDB failed: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`
+			DROP VIEW selene_excluded;
+			CREATE VIEW selene_excluded AS
+				SELECT 'm1' AS id, 'mut' AS mutator, 'a.go' AS file, 'pkg' AS package, 'Fn' AS function_name, 1 AS line, 1 AS col, 'reason' AS reason
+				UNION ALL
+				SELECT json('{bad'), 'mut', 'a.go', 'pkg', 'Fn', 2, 1, 'reason';
+		`); err != nil {
+			t.Fatalf("failed to replace selene_excluded view: %v", err)
+		}
+
+		if _, err := QueryExcluded(db); err == nil {
+			t.Fatalf("expected QueryExcluded to propagate rows.Err(), got nil")
+		}
+	})
+
+	t.Run("QueryZeroKillTests", func(t *testing.T) {
+		db, err := InitDB(":memory:")
+		if err != nil {
+			t.Fatalf("InitDB failed: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`
+			DROP VIEW selene_zero_kill_tests;
+			CREATE VIEW selene_zero_kill_tests AS
+				SELECT 'TestA' AS test_name, 'pkg' AS package
+				UNION ALL
+				SELECT json('{bad'), 'pkg';
+		`); err != nil {
+			t.Fatalf("failed to replace selene_zero_kill_tests view: %v", err)
+		}
+
+		if _, err := QueryZeroKillTests(db); err == nil {
+			t.Fatalf("expected QueryZeroKillTests to propagate rows.Err(), got nil")
+		}
+	})
 }
