@@ -483,10 +483,11 @@ func Run(patterns []string, config Config) (*Report, error) {
 		relFile := workspaceRelPath(filename)
 		pkgPath := resolvePkgForFile(filename)
 		exclusions := mutator.BuildDestructiveExclusionSet(pf.File, pf.Fset)
+		nonExecutable := mutator.BuildNonExecutableSet(pf.File)
 		fileSeq := 0
 
 		ast.Inspect(pf.File, func(n ast.Node) bool {
-			if n == nil {
+			if n == nil || nonExecutable[n] {
 				return true
 			}
 			for _, m := range config.Mutators {

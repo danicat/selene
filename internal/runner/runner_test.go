@@ -808,3 +808,87 @@ func TestRun_SurfacesWorkerDirError(t *testing.T) {
 		t.Errorf("expected worker directory error, got: %v", err)
 	}
 }
+
+func TestRun_SkipsNonExecutableImportsAndStructTags(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/filtertest\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	src := `package filtertest
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+type User struct {
+	Name string ` + "`json:\"name\"`" + `
+	Role string ` + "`json:\"role\"`" + `
+}
+
+var defaultRole = "member"
+
+func Encode(name string) (string, error) {
+	wrapper := struct {
+		User
+		Tag string ` + "`json:\"tag\"`" + `
+	}{
+		User: User{Name: strings.TrimSpace(name), Role: defaultRole},
+		Tag:  "v1",
+	}
+	b, err := json.Marshal(wrapper)
+	return string(b), err
+}
+`
+	srcPath := filepath.Join(dir, "user.go")
+	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	testSrc := `package filtertest
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestEncode(t *testing.T) {
+	out, err := Encode(" alice ")
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if !strings.Contains(out, "\"member\"") || !strings.Contains(out, "\"v1\"") {
+		t.Fatalf("unexpected encoded output: %s", out)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "user_test.go"), []byte(testSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Run([]string{srcPath}, Config{
+		MutationDir: filepath.Join(t.TempDir(), "mut"),
+		Mutators:    []mutator.Mutator{&mutator.StringLiteralMutator{}},
+		Workers:     2,
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	// Fixture has 2 import paths + 3 struct tags (5 non-executable) + 2 executable strings ("member", "v1").
+	// Only the 2 executable strings should enter the mutation denominator.
+	if report.Total != 2 {
+		t.Fatalf("expected Total=2 (only executable strings), got %d (killed=%d, survived=%d, uncovered=%d)",
+			report.Total, report.Killed, report.Survived, report.Uncovered)
+	}
+	if report.Killed != 1 && report.Killed != 2 {
+		t.Errorf("expected executable strings to be tested/killed, got killed=%d uncovered=%d", report.Killed, report.Uncovered)
+	}
+	// Note: package-level var `defaultRole = "member"` is evaluated at package init (uncovered by per-test line cover),
+	// while `"v1"` inside Encode is covered and killed by TestEncode. Verify zero non-executable mutations appeared.
+	if report.Survived != 0 {
+		t.Errorf("expected 0 survived mutations, got %d", report.Survived)
+	}
+}
