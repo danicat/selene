@@ -63,6 +63,16 @@ selene --db testquery.db -workers 8 ./...
 
 ---
 
+## 🎬 Terminal Demo
+
+A repeatable [Charm VHS](https://github.com/charmbracelet/vhs) script at [`demo/selene.tape`](demo/selene.tape) walks through standard, verbose (`-v`), and parallel JSON (`-json -workers 4`) mutation runs on a self-contained Go package. With `vhs`, `go`, and `selene` on your `PATH`, run the command below to generate `selene-showcase.mp4` locally:
+
+```bash
+vhs demo/selene.tape
+```
+
+---
+
 ## ⚙️ CLI Flags Reference
 
 | Flag | Type | Default | Description |
