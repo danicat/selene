@@ -17,7 +17,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -353,6 +355,57 @@ func TestEnsureMutationDir_Permissions(t *testing.T) {
 		cleanup()
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Errorf("expected cleanup to remove temp dir %s", dir)
+		}
+	})
+}
+
+func TestCLI_SubprocessFlagsAndExitCodes(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "selene-test-bin")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build selene binary: %v\n%s", err, out)
+	}
+
+	t.Run("version flag exits 0", func(t *testing.T) {
+		out, err := exec.Command(binPath, "-version").CombinedOutput()
+		if err != nil {
+			t.Fatalf("-version failed: %v\n%s", err, out)
+		}
+		if !strings.HasPrefix(strings.TrimSpace(string(out)), "selene ") {
+			t.Errorf("unexpected -version output: %q", string(out))
+		}
+	})
+
+	t.Run("missing args exits 1 with usage", func(t *testing.T) {
+		out, err := exec.Command(binPath).CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected exit code 1, got err=%v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "Usage:") {
+			t.Errorf("expected Usage text, got:\n%s", out)
+		}
+	})
+
+	t.Run("negative timebox exits 2", func(t *testing.T) {
+		out, err := exec.Command(binPath, "-timebox", "-1s", ".").CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("expected exit code 2, got err=%v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "duration must be positive") {
+			t.Errorf("expected positive duration error, got:\n%s", out)
+		}
+	})
+
+	t.Run("leading-dash arg after -- fails fast without executing", func(t *testing.T) {
+		out, err := exec.Command(binPath, "--", "-toolexec=echo_should_not_run").CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit for leading-dash pattern, got output:\n%s", out)
 		}
 	})
 }

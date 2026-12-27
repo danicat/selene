@@ -15,7 +15,10 @@
 package runner
 
 import (
+	"errors"
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -591,5 +594,217 @@ func TestChainedBool(t *testing.T) {
 				t.Errorf("parent container TestClassifyFogIndex should be pruned from killed_by, got %q for %s", killedBy, id)
 			}
 		}
+	}
+}
+
+func TestClassifyGoTestOutcome(t *testing.T) {
+	t.Run("Go 1.24+ JSON build-fail classified as killed build failure", func(t *testing.T) {
+		events := []TestEvent{
+			{Action: "build-output", Package: "example.com/p", Output: "# example.com/p\n"},
+			{Action: "build-fail"},
+			{Action: "fail", Package: "example.com/p", FailedBuild: "example.com/p"},
+		}
+		status, bFailures, killedBy, _ := classifyGoTestOutcome(events, errors.New("exit status 1"), nil, false)
+		if status != "killed" || bFailures != 1 || len(killedBy) != 0 {
+			t.Fatalf("got (%q, %d, %v), want (killed, 1, [])", status, bFailures, killedBy)
+		}
+	})
+
+	t.Run("package-level fail without Test (init panic) classified as killed", func(t *testing.T) {
+		events := []TestEvent{
+			{Action: "start", Package: "example.com/p"},
+			{Action: "output", Package: "example.com/p", Output: "panic: broken init\n"},
+			{Action: "fail", Package: "example.com/p"},
+		}
+		status, bFailures, killedBy, _ := classifyGoTestOutcome(events, errors.New("exit status 2"), nil, false)
+		if status != "killed" || bFailures != 0 || len(killedBy) != 0 {
+			t.Fatalf("got (%q, %d, %v), want (killed, 0, [])", status, bFailures, killedBy)
+		}
+	})
+
+	t.Run("non-zero cmdErr with no fail events classified as killed build failure", func(t *testing.T) {
+		status, bFailures, _, _ := classifyGoTestOutcome(nil, errors.New("exit status 2"), nil, false)
+		if status != "killed" || bFailures != 1 {
+			t.Fatalf("got (%q, %d), want (killed, 1)", status, bFailures)
+		}
+	})
+
+	t.Run("parse error classified as killed build failure", func(t *testing.T) {
+		status, bFailures, _, _ := classifyGoTestOutcome(nil, errors.New("exit status 1"), errors.New("bad json"), false)
+		if status != "killed" || bFailures != 1 {
+			t.Fatalf("got (%q, %d), want (killed, 1)", status, bFailures)
+		}
+	})
+
+	t.Run("timeout classified as killed (timeout)", func(t *testing.T) {
+		status, bFailures, _, _ := classifyGoTestOutcome(nil, errors.New("deadline"), nil, true)
+		if status != "killed (timeout)" || bFailures != 0 {
+			t.Fatalf("got (%q, %d), want (killed (timeout), 0)", status, bFailures)
+		}
+	})
+
+	t.Run("passing events with nil cmdErr classified as survived", func(t *testing.T) {
+		events := []TestEvent{
+			{Action: "run", Package: "example.com/p", Test: "TestOK"},
+			{Action: "pass", Package: "example.com/p", Test: "TestOK"},
+			{Action: "pass", Package: "example.com/p"},
+		}
+		status, bFailures, killedBy, executed := classifyGoTestOutcome(events, nil, nil, false)
+		if status != "survived" || bFailures != 0 || len(killedBy) != 0 || len(executed) != 2 {
+			t.Fatalf("got (%q, %d, %v, %v), want (survived, 0, [], len=2)", status, bFailures, killedBy, executed)
+		}
+	})
+}
+
+func TestRun_BuildFailAndInitPanicNotMisclassifiedAsSurvived(t *testing.T) {
+	t.Run("compile-breaking mutation (build-fail JSON) is killed with BuildFailures=1", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/buildfail\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// ArithmeticMutator flips string "+" to "-" which fails compilation and emits Go 1.24+ JSON build-fail events.
+		srcPath := filepath.Join(dir, "concat.go")
+		if err := os.WriteFile(srcPath, []byte("package buildfail\n\nfunc Concat(a, b string) string {\n\treturn a + b\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "concat_test.go"), []byte("package buildfail\n\nimport \"testing\"\n\nfunc TestConcat(t *testing.T) {\n\tif Concat(\"a\", \"b\") != \"ab\" {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		report, err := Run([]string{srcPath}, Config{
+			MutationDir: filepath.Join(t.TempDir(), "mut"),
+			Mutators:    []mutator.Mutator{&mutator.ArithmeticMutator{}},
+			Workers:     1,
+			Timeout:     5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if report.Total != 1 || report.Killed != 1 || report.BuildFailures != 1 || report.Survived != 0 {
+			t.Fatalf("got Total=%d Killed=%d BuildFailures=%d Survived=%d, want Total=1 Killed=1 BuildFailures=1 Survived=0",
+				report.Total, report.Killed, report.BuildFailures, report.Survived)
+		}
+	})
+
+	t.Run("package init panic (package-level fail with Test==\"\") is killed, not survived", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/initpanic\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcPath := filepath.Join(dir, "init.go")
+		src := `package initpanic
+
+var ready = true
+
+func init() {
+	if !ready {
+		panic("init failed")
+	}
+}
+
+func Ready() bool { return ready }
+`
+		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		testSrc := `package initpanic
+
+import "testing"
+
+func TestReady(t *testing.T) {
+	if !Ready() {
+		t.Fatal("not ready")
+	}
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "init_test.go"), []byte(testSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		report, err := Run([]string{srcPath}, Config{
+			MutationDir: filepath.Join(t.TempDir(), "mut"),
+			Mutators:    []mutator.Mutator{&mutator.ReverseIfCond{}},
+			Workers:     1,
+			Timeout:     5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if report.Total != 1 || report.Killed != 1 || report.Survived != 0 {
+			t.Fatalf("got Total=%d Killed=%d Survived=%d, want Total=1 Killed=1 Survived=0",
+				report.Total, report.Killed, report.Survived)
+		}
+	})
+}
+
+func TestEnclosingFuncName_IncludesReceiver(t *testing.T) {
+	src := `package sample
+
+type A struct{}
+type B struct{}
+type Box[T any, U any] struct{}
+
+func Plain() int { return 1 }
+func (a A) String() string { return "a" }
+func (b *B) String() string { return "b" }
+func (x *Box[T, U]) Get() int { return 2 }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "sample.go", src, 0)
+	if err != nil {
+		t.Fatalf("ParseFile failed: %v", err)
+	}
+
+	got := make([]string, 0, 4)
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			got = append(got, enclosingFuncName(file, fn.Body.Lbrace))
+		}
+	}
+	want := []string{"Plain", "(A).String", "(*B).String", "(*Box[T, U]).Get"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("decl[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestRun_SurfacesWorkerDirError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/workererr\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcPath := filepath.Join(dir, "calc.go")
+	if err := os.WriteFile(srcPath, []byte("package workererr\n\nfunc Add(a, b int) int { return a + b }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mutDir := filepath.Join(t.TempDir(), "mut")
+	if err := os.MkdirAll(mutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Block worker-0 directory creation with a regular file at that exact path.
+	if err := os.WriteFile(filepath.Join(mutDir, "worker-0"), []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := NewMemoryTestIndex()
+	idx.AddCoverage(srcPath, 1, 5, "TestAdd")
+
+	_, err := Run([]string{srcPath}, Config{
+		MutationDir: mutDir,
+		Mutators:    []mutator.Mutator{&mutator.ArithmeticMutator{}},
+		Workers:     1,
+		Timeout:     5 * time.Second,
+		TestIndex:   idx,
+	})
+	if err == nil {
+		t.Fatalf("expected Run to surface worker directory creation error, got nil")
+	}
+	if !strings.Contains(err.Error(), "worker 0 failed to create directory") {
+		t.Errorf("expected worker directory error, got: %v", err)
 	}
 }

@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -26,7 +25,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
+
+const defaultCoverageTestTimeout = 30 * time.Second
 
 // TestIndex provides thread-safe in-memory mapping from (file, line) to covering test names.
 type TestIndex interface {
@@ -93,14 +95,21 @@ func (idx *MemoryTestIndex) DiscoveredTests() []PackageTest {
 
 // normalizePath cleans and standardizes file path for consistent matching.
 func normalizePath(path string) string {
-	abs, err := filepath.Abs(path)
-	if err == nil {
-		return abs
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if filepath.IsAbs(path) {
+		return clean
 	}
-	return filepath.Clean(path)
+	if _, err := os.Stat(path); err == nil {
+		if abs, absErr := filepath.Abs(path); absErr == nil {
+			return filepath.ToSlash(filepath.Clean(abs))
+		}
+	}
+	return clean
 }
 
-// AddCoverage registers a test covering the specified line range in a file.
+// AddCoverage registers a test covering the specified line range in a file
+// under a single canonical normalized path key so distinct packages sharing a
+// basename stay isolated and relative files never create duplicate ambiguous keys.
 func (idx *MemoryTestIndex) AddCoverage(file string, startLine, endLine int, testName string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -111,26 +120,6 @@ func (idx *MemoryTestIndex) AddCoverage(file string, startLine, endLine int, tes
 		endLine:   endLine,
 		testName:  testName,
 	})
-
-	// Also index under cleaned original path if different
-	cleanFile := filepath.Clean(file)
-	if cleanFile != normFile {
-		idx.ranges[cleanFile] = append(idx.ranges[cleanFile], coverageRange{
-			startLine: startLine,
-			endLine:   endLine,
-			testName:  testName,
-		})
-	}
-
-	// Also index under base file name in case relative/partial paths are matched
-	base := filepath.Base(file)
-	if base != normFile && base != cleanFile {
-		idx.ranges[base] = append(idx.ranges[base], coverageRange{
-			startLine: startLine,
-			endLine:   endLine,
-			testName:  testName,
-		})
-	}
 }
 
 // IsCovered reports whether at least one test covers the specified line in the file.
@@ -145,28 +134,33 @@ func (idx *MemoryTestIndex) GetCoveringTests(file string, line int) []string {
 
 	testSet := make(map[string]bool)
 	normFile := normalizePath(file)
-	cleanFile := filepath.Clean(file)
-	baseFile := filepath.Base(file)
 
 	var candidateRanges [][]coverageRange
 
-	// 1. Prioritize exact matches first
+	// 1. Prioritize exact canonical match first.
 	if r, exists := idx.ranges[normFile]; exists {
 		candidateRanges = append(candidateRanges, r)
-	} else if cleanFile != normFile {
-		if r, exists := idx.ranges[cleanFile]; exists {
-			candidateRanges = append(candidateRanges, r)
-		}
 	}
 
-	// 2. Only fallback to base filename or suffix matching if no exact matches exist
+	// 2. Fallback to path-segment matching without cross-package basename collisions.
 	if len(candidateRanges) == 0 {
-		if r, exists := idx.ranges[baseFile]; exists {
-			candidateRanges = append(candidateRanges, r)
+		if !strings.Contains(normFile, "/") {
+			// Single bare filename query: only match if unambiguously backed by a single indexed file.
+			suffix := "/" + normFile
+			var matchedKey string
+			matchCount := 0
+			for key := range idx.ranges {
+				if key == normFile || strings.HasSuffix(key, suffix) {
+					matchedKey = key
+					matchCount++
+				}
+			}
+			if matchCount == 1 {
+				candidateRanges = append(candidateRanges, idx.ranges[matchedKey])
+			}
 		} else {
 			for key, r := range idx.ranges {
-				if strings.HasSuffix(normFile, key) || strings.HasSuffix(key, normFile) ||
-					strings.HasSuffix(cleanFile, key) || strings.HasSuffix(key, cleanFile) {
+				if matchCoveragePath(normFile, key) {
 					candidateRanges = append(candidateRanges, r)
 				}
 			}
@@ -253,123 +247,165 @@ func BuildRunFilter(tests []string) string {
 }
 
 // BuildCoverageIndex profiles tests across the specified targets to map which tests cover which source lines.
-// It compiles the test binary for each target package once, then runs individual tests with coverage profiling,
-// indexing all statement-level coverage into a MemoryTestIndex.
-func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers int, tempDir string, verbose bool) (*MemoryTestIndex, error) {
+// It compiles each target package's test binary once, runs individual tests with per-test timeout and process-group
+// isolation (defaulting to 30s when perTestTimeout <= 0), and removes each package test binary immediately after execution.
+func BuildCoverageIndex(ctx context.Context, targets []PackageTarget, workers int, tempDir string, perTestTimeout time.Duration) (*MemoryTestIndex, error) {
 	index := NewMemoryTestIndex()
 	if workers <= 0 {
 		workers = runtime.NumCPU()
 	}
+	if perTestTimeout <= 0 {
+		perTestTimeout = defaultCoverageTestTimeout
+	}
 
 	for targetIdx, target := range targets {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-
-		tests, err := DiscoverTests(target.Dir)
-		if err != nil || len(tests) == 0 {
-			continue
-		}
-		for _, t := range tests {
-			index.AddDiscoveredTest(target.ImportPath, t)
-		}
-
-		testBin := filepath.Join(tempDir, fmt.Sprintf("test_pkg_%d.bin", targetIdx))
-		if runtime.GOOS == "windows" {
-			testBin += ".exe"
-		}
-
-		// Compile test binary with coverage enabled
-		buildCmd := exec.CommandContext(ctx, "go", "test", "-c", "-coverpkg=./...", "-o", testBin, ".")
-		buildCmd.Dir = target.Dir
-		if _, err := buildCmd.CombinedOutput(); err != nil {
-			// Fall back to -cover if -coverpkg=./... fails
-			fallbackCmd := exec.CommandContext(ctx, "go", "test", "-c", "-cover", "-o", testBin, ".")
-			fallbackCmd.Dir = target.Dir
-			if out2, err2 := fallbackCmd.CombinedOutput(); err2 != nil {
-				return nil, fmt.Errorf("failed to compile tests in %s: %s\n%s", target.Dir, err2, out2)
-			}
-		}
-		defer func(bin string) { _ = os.Remove(bin) }(testBin)
-
-		type testJob struct {
-			testName string
-			index    int
-		}
-		jobChan := make(chan testJob, len(tests))
-		for i, t := range tests {
-			jobChan <- testJob{testName: t, index: i}
-		}
-		close(jobChan)
-
-		numWorkers := min(workers, len(tests))
-		var wg sync.WaitGroup
-		var errMu sync.Mutex
-		var firstErr error
-
-		for range numWorkers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for job := range jobChan {
-					if ctx.Err() != nil {
-						return
-					}
-
-					covFile := filepath.Join(tempDir, fmt.Sprintf("cov_%d_%d.out", targetIdx, job.index))
-					runCmd := exec.CommandContext(ctx, testBin, "-test.v", "-test.run", "^"+regexp.QuoteMeta(job.testName)+"$", "-test.coverprofile="+covFile)
-					runCmd.Dir = target.Dir
-					out, err := runCmd.CombinedOutput()
-					if err != nil {
-						errMu.Lock()
-						if firstErr == nil {
-							firstErr = fmt.Errorf("baseline test %q failed in %s: %s\n%s", job.testName, target.Dir, err, out)
-						}
-						errMu.Unlock()
-						_ = os.Remove(covFile)
-						return
-					}
-
-					for line := range strings.SplitSeq(string(out), "\n") {
-						line = strings.TrimSpace(line)
-						if after, ok := strings.CutPrefix(line, "=== RUN"); ok {
-							subName := strings.TrimSpace(after)
-							if subName != "" {
-								index.AddDiscoveredTest(target.ImportPath, subName)
-							}
-						}
-					}
-
-					if err := indexCoverageFile(index, covFile, job.testName, target.Dir); err != nil {
-						errMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-						}
-						errMu.Unlock()
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-
-		if firstErr != nil {
-			return nil, firstErr
+		if err := profileTargetPackage(ctx, targetIdx, target, targets, workers, tempDir, perTestTimeout, index); err != nil {
+			return nil, err
 		}
 	}
 
 	return index, nil
 }
 
-func indexCoverageFile(index *MemoryTestIndex, covFile, testName, pkgDir string) error {
+func profileTargetPackage(ctx context.Context, targetIdx int, target PackageTarget, allTargets []PackageTarget, workers int, tempDir string, perTestTimeout time.Duration, index *MemoryTestIndex) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	tests, err := DiscoverTests(target.Dir)
+	if err != nil || len(tests) == 0 {
+		return nil
+	}
+	for _, t := range tests {
+		index.AddDiscoveredTest(target.ImportPath, t)
+	}
+
+	testBin := filepath.Join(tempDir, fmt.Sprintf("test_pkg_%d.bin", targetIdx))
+	if runtime.GOOS == "windows" {
+		testBin += ".exe"
+	}
+
+	// Compile test binary with coverage enabled
+	buildCmd := newIsolatedCmd(ctx, target.Dir, "go", "test", "-c", "-coverpkg=./...", "-o", testBin, ".")
+	if _, err := buildCmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Fall back to -cover if -coverpkg=./... fails
+		fallbackCmd := newIsolatedCmd(ctx, target.Dir, "go", "test", "-c", "-cover", "-o", testBin, ".")
+		if out2, err2 := fallbackCmd.CombinedOutput(); err2 != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("failed to compile tests in %s: %s\n%s", target.Dir, err2, out2)
+		}
+	}
+	defer func() { _ = os.Remove(testBin) }()
+
+	type testJob struct {
+		testName string
+		index    int
+	}
+	jobChan := make(chan testJob, len(tests))
+	for i, t := range tests {
+		jobChan <- testJob{testName: t, index: i}
+	}
+	close(jobChan)
+
+	numWorkers := min(workers, len(tests))
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+
+	for range numWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobChan {
+				if ctx.Err() != nil {
+					return
+				}
+
+				covFile := filepath.Join(tempDir, fmt.Sprintf("cov_%d_%d.out", targetIdx, job.index))
+				testCtx, testCancel := context.WithTimeout(ctx, perTestTimeout)
+				runCmd := newIsolatedCmd(testCtx, target.Dir, testBin, "-test.v", "-test.run", "^"+regexp.QuoteMeta(job.testName)+"$", "-test.coverprofile="+covFile)
+				out, err := runCmd.CombinedOutput()
+				timedOut := testCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+				testCancel()
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						if timedOut {
+							firstErr = fmt.Errorf("baseline test %q timed out after %v in %s", job.testName, perTestTimeout, target.Dir)
+						} else {
+							firstErr = fmt.Errorf("baseline test %q failed in %s: %s\n%s", job.testName, target.Dir, err, out)
+						}
+					}
+					errMu.Unlock()
+					_ = os.Remove(covFile)
+					return
+				}
+
+				for line := range strings.SplitSeq(string(out), "\n") {
+					line = strings.TrimSpace(line)
+					if after, ok := strings.CutPrefix(line, "=== RUN"); ok {
+						subName := strings.TrimSpace(after)
+						if subName != "" {
+							index.AddDiscoveredTest(target.ImportPath, subName)
+						}
+					}
+				}
+
+				if err := indexCoverageFile(index, covFile, job.testName, target.Dir, allTargets); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	return firstErr
+}
+
+// resolveCoverageFilePath maps a Go coverprofile import-qualified file path
+// (e.g. "example.com/mod/pkgA/main.go") to its exact absolute path on disk when
+// the package is in targets, avoiding cross-package collisions.
+func resolveCoverageFilePath(covFile string, targets []PackageTarget) string {
+	slashCov := filepath.ToSlash(filepath.Clean(covFile))
+	// Prefer the longest matching ImportPath prefix so nested subpackages match accurately.
+	bestLen := -1
+	resolved := slashCov
+	for _, tgt := range targets {
+		if tgt.ImportPath == "" || tgt.Dir == "" {
+			continue
+		}
+		prefix := tgt.ImportPath + "/"
+		if strings.HasPrefix(slashCov, prefix) && len(tgt.ImportPath) > bestLen {
+			rel := strings.TrimPrefix(slashCov, prefix)
+			if rel != "" && !strings.Contains(rel, "/") {
+				bestLen = len(tgt.ImportPath)
+				resolved = filepath.ToSlash(filepath.Join(tgt.Dir, rel))
+			}
+		}
+	}
+	return resolved
+}
+
+func indexCoverageFile(index *MemoryTestIndex, covFile, testName, pkgDir string, targets []PackageTarget) error {
 	cov, err := LoadCoverage(covFile)
 	_ = os.Remove(covFile)
 	if err != nil {
 		return fmt.Errorf("failed to load coverage profile for test %q in %s: %w", testName, pkgDir, err)
 	}
 	for file, blocks := range cov.Blocks {
+		resolvedFile := resolveCoverageFilePath(file, targets)
 		for _, b := range blocks {
-			index.AddCoverage(file, b.StartLine, b.EndLine, testName)
+			index.AddCoverage(resolvedFile, b.StartLine, b.EndLine, testName)
 		}
 	}
 	return nil

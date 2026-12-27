@@ -126,48 +126,40 @@ func LoadCoverage(filename string) (*Coverage, error) {
 	return cov, nil
 }
 
-// IsCovered checks if a position is covered.
-// Note: filename in coverage profile might be relative or absolute depending on how test was run.
-// We assume simple matching for now.
+// matchCoveragePath reports whether queryPath and indexedPath refer to the same
+// Go source file without falling back to bare filename matching across packages.
+func matchCoveragePath(queryPath, indexedPath string) bool {
+	q := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(queryPath)), "/")
+	idx := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(indexedPath)), "/")
+	if q == "" || q == "." || idx == "" || idx == "." {
+		return false
+	}
+	if q == idx {
+		return true
+	}
+
+	qParts := strings.Split(q, "/")
+	iParts := strings.Split(idx, "/")
+
+	// Match path components from right to left. Require at least filename +
+	// immediate parent directory (>= 2 components) so distinct packages sharing
+	// a basename (e.g. pkgA/main.go vs pkgB/main.go) never collide.
+	matched := 0
+	for qi, ii := len(qParts)-1, len(iParts)-1; qi >= 0 && ii >= 0 && qParts[qi] == iParts[ii]; qi, ii = qi-1, ii-1 {
+		matched++
+	}
+	return matched >= 2
+}
+
+// IsCovered checks if a position is covered without cross-package basename collisions.
 func (c *Coverage) IsCovered(filename string, line int) bool {
-	// Try to match filename suffix
 	for covFile, blocks := range c.Blocks {
-		match := false
-		if strings.HasSuffix(filename, covFile) {
-			match = true
-		} else if strings.HasSuffix(covFile, filepath.Base(filename)) {
-			// If coverage file ends with our filename (e.g. pkg/file.go ends with file.go)
-			// This is useful when comparing absolute paths to relative ones in profile.
-			match = true
-		} else {
-
-			// If covFile has a module prefix, try to match after the last / of the module name
-			// This is still a bit simplified but better than before.
-			// Actually, the most robust way is to see if the filename ends with the covFile
-			// after we possibly strip some components.
-			// Let's try matching the components from right to left.
-			fParts := strings.Split(filename, "/")
-			cParts := strings.Split(covFile, "/")
-
-			if len(fParts) > 0 && len(cParts) > 0 {
-				i := len(fParts) - 1
-				j := len(cParts) - 1
-				for i >= 0 && j >= 0 && fParts[i] == cParts[j] {
-					i--
-					j--
-				}
-				// If we matched at least the filename and the immediate parent dir
-				if (len(cParts)-1-j) >= 2 || (len(cParts) == 1 && j == -1) {
-					match = true
-				}
-			}
+		if !matchCoveragePath(filename, covFile) {
+			continue
 		}
-
-		if match {
-			for _, b := range blocks {
-				if line >= b.StartLine && line <= b.EndLine {
-					return true
-				}
+		for _, b := range blocks {
+			if line >= b.StartLine && line <= b.EndLine {
+				return true
 			}
 		}
 	}

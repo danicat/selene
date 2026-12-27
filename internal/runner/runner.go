@@ -23,6 +23,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"go/types"
 	"io"
 	"log"
 	"math/rand"
@@ -41,12 +42,13 @@ import (
 const mutationDirPerm = 0o700
 
 type TestEvent struct {
-	Time    time.Time
-	Action  string
-	Package string
-	Test    string
-	Elapsed float64
-	Output  string
+	Time        time.Time
+	Action      string
+	Package     string
+	Test        string
+	Elapsed     float64
+	Output      string
+	FailedBuild string
 }
 
 type ParsedFile struct {
@@ -147,7 +149,8 @@ func workspaceRelPath(filename string) string {
 	return filepath.ToSlash(filepath.Clean(filename))
 }
 
-// enclosingFuncName returns the function or method name of the *ast.FuncDecl enclosing pos.
+// enclosingFuncName returns the function or receiver-qualified method name of
+// the *ast.FuncDecl enclosing pos (e.g. "Foo", "(A).String", "(*B).String").
 func enclosingFuncName(file *ast.File, pos token.Pos) string {
 	if file == nil {
 		return ""
@@ -155,6 +158,11 @@ func enclosingFuncName(file *ast.File, pos token.Pos) string {
 	for _, decl := range file.Decls {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
 			if pos >= fn.Pos() && pos <= fn.End() && fn.Name != nil {
+				if fn.Recv != nil && len(fn.Recv.List) > 0 {
+					if recv := types.ExprString(fn.Recv.List[0].Type); recv != "" {
+						return fmt.Sprintf("(%s).%s", recv, fn.Name.Name)
+					}
+				}
 				return fn.Name.Name
 			}
 		}
@@ -429,7 +437,8 @@ func Run(patterns []string, config Config) (*Report, error) {
 		if config.Verbose {
 			log.Println("profiling test coverage...")
 		}
-		testIndex, err := BuildCoverageIndex(ctx, targets, config.Workers, config.MutationDir, config.Verbose)
+		baselineTimeout := max(config.Timeout, defaultCoverageTestTimeout)
+		testIndex, err := BuildCoverageIndex(ctx, targets, config.Workers, config.MutationDir, baselineTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, fmt.Errorf("timebox (%v) expired during baseline test coverage profiling", config.Timebox)
@@ -609,6 +618,16 @@ func Run(patterns []string, config Config) (*Report, error) {
 	}()
 
 	var astMu sync.Mutex
+	var workerErrMu sync.Mutex
+	var workerErr error
+	recordWorkerErr := func(err error) {
+		workerErrMu.Lock()
+		if workerErr == nil {
+			workerErr = err
+		}
+		workerErrMu.Unlock()
+		cancel()
+	}
 
 	// Workers
 	var wg sync.WaitGroup
@@ -618,7 +637,7 @@ func Run(patterns []string, config Config) (*Report, error) {
 			defer wg.Done()
 			workerDir := filepath.Join(config.MutationDir, fmt.Sprintf("worker-%d", workerID))
 			if err := os.MkdirAll(workerDir, mutationDirPerm); err != nil {
-				log.Printf("worker %d failed to create dir: %v", workerID, err)
+				recordWorkerErr(fmt.Errorf("worker %d failed to create directory %s: %w", workerID, workerDir, err))
 				return
 			}
 			defer func() { _ = os.RemoveAll(workerDir) }()
@@ -642,23 +661,15 @@ func Run(patterns []string, config Config) (*Report, error) {
 				astMu.Unlock()
 
 				if writeErr != nil {
-					if config.Verbose {
-						log.Printf("failed to write mutated file: %s", writeErr)
-					}
-					continue
+					recordWorkerErr(fmt.Errorf("worker %d failed to write mutated file %s: %w", workerID, mutatedFile, writeErr))
+					return
 				}
-
-				status := "survived"
-				bFailures := 0
-				var killedBy []string
 
 				absOrig, _ := filepath.Abs(t.absFilename)
 				overlays := map[string]string{absOrig: mutatedFile}
 				if err := createOverlayFile(overlayPath, overlays); err != nil {
-					if config.Verbose {
-						log.Printf("failed to create overlay: %s", err)
-					}
-					continue
+					recordWorkerErr(fmt.Errorf("worker %d failed to create overlay %s: %w", workerID, overlayPath, err))
+					return
 				}
 
 				pkgDir := filepath.Dir(absOrig)
@@ -675,39 +686,16 @@ func Run(patterns []string, config Config) (*Report, error) {
 				testTimeout := config.Timeout
 
 				testCtx, testCancel := context.WithTimeout(ctx, testTimeout)
-				events, err := runGoTest(testCtx, pkgDir, overlayPath, runFilter)
+				testRes := runGoTest(testCtx, pkgDir, overlayPath, runFilter)
+				timedOut := testCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 				testCancel()
 
 				if ctx.Err() != nil {
-					// Timebox expired during execution; do not record partial result
+					// Timebox expired or worker error cancelled run; do not record partial result
 					break
 				}
 
-				var executed []string
-				if err != nil {
-					if testCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-						status = "killed (timeout)"
-					} else {
-						status = "killed"
-						bFailures = 1
-					}
-				} else {
-					killed := false
-					for _, e := range events {
-						if e.Test != "" {
-							executed = append(executed, e.Test)
-						}
-						if e.Action == "fail" && e.Test != "" {
-							killed = true
-							killedBy = append(killedBy, e.Test)
-						}
-					}
-					if killed {
-						status = "killed"
-						// Prune parent container tests from killedBy so only leaf tests are recorded (Fixes S5)
-						killedBy = ExtractLeafTests(killedBy)
-					}
-				}
+				status, bFailures, killedBy, executed := classifyGoTestOutcome(testRes.events, testRes.cmdErr, testRes.parseErr, timedOut)
 
 				results <- mutationResult{
 					status:        status,
@@ -739,6 +727,12 @@ func Run(patterns []string, config Config) (*Report, error) {
 	}()
 
 	wg.Wait()
+
+	if workerErr != nil {
+		close(results)
+		<-finalReport
+		return nil, workerErr
+	}
 
 	expired := ctx.Err() != nil
 	if !expired {
@@ -873,29 +867,91 @@ func createOverlayFile(overlayPath string, overlays map[string]string) (err erro
 	return err
 }
 
-func runGoTest(ctx context.Context, pkgDir, overlay, runFilter string) ([]TestEvent, error) {
+type goTestResult struct {
+	events   []TestEvent
+	cmdErr   error
+	parseErr error
+}
+
+func newIsolatedCmd(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	configureProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		return killProcessGroup(cmd)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	return cmd
+}
+
+func runGoTest(ctx context.Context, pkgDir, overlay, runFilter string) goTestResult {
 	args := []string{"test", "-count=1", "--json", "--overlay", overlay}
 	if runFilter != "" {
 		args = append(args, "-run", runFilter)
 	}
 	args = append(args, ".")
 
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = pkgDir
-	configureProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		return killProcessGroup(cmd)
-	}
-	cmd.WaitDelay = 2 * time.Second
+	cmd := newIsolatedCmd(ctx, pkgDir, "go", args...)
 
-	out, err := cmd.CombinedOutput()
+	out, cmdErr := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return goTestResult{cmdErr: ctx.Err()}
 	}
-	if err != nil && len(out) == 0 {
-		return nil, err
+	if len(out) == 0 {
+		return goTestResult{cmdErr: cmdErr}
 	}
-	return parseGoTestOutput(out)
+	events, parseErr := parseGoTestOutput(out)
+	return goTestResult{
+		events:   events,
+		cmdErr:   cmdErr,
+		parseErr: parseErr,
+	}
+}
+
+// classifyGoTestOutcome determines mutant status from parsed go test -json events
+// and the command/parse errors, ensuring Go 1.24+ JSON build-fail events and
+// package-level failures (init panics / TestMain exits) are never misclassified as survived.
+func classifyGoTestOutcome(events []TestEvent, cmdErr, parseErr error, timedOut bool) (status string, bFailures int, killedBy, executed []string) {
+	if timedOut {
+		return "killed (timeout)", 0, nil, nil
+	}
+
+	var testKilled, buildFailed, pkgFailed bool
+	for _, e := range events {
+		if e.Test != "" {
+			executed = append(executed, e.Test)
+		}
+		switch e.Action {
+		case "build-fail":
+			buildFailed = true
+		case "fail":
+			if e.FailedBuild != "" {
+				buildFailed = true
+			} else if e.Test != "" {
+				testKilled = true
+				killedBy = append(killedBy, e.Test)
+			} else {
+				pkgFailed = true
+			}
+		}
+	}
+
+	if buildFailed {
+		return "killed", 1, nil, executed
+	}
+	if testKilled {
+		return "killed", 0, ExtractLeafTests(killedBy), executed
+	}
+	if parseErr != nil {
+		return "killed", 1, nil, executed
+	}
+	if pkgFailed {
+		return "killed", 0, nil, executed
+	}
+	if cmdErr != nil {
+		return "killed", 1, nil, executed
+	}
+	return "survived", 0, nil, executed
 }
 
 func parseGoTestOutput(testOutput []byte) ([]TestEvent, error) {

@@ -121,3 +121,23 @@ func TestCoverage_IsCovered(t *testing.T) {
 		t.Errorf("expected other.go line 12 not to be covered")
 	}
 }
+
+func TestCoverage_IsCovered_NoBasenameCollision(t *testing.T) {
+	cov := &Coverage{
+		Blocks: map[string][]Block{
+			"example.com/mod/pkgA/main.go": {
+				{StartLine: 5, StartCol: 1, EndLine: 10, EndCol: 2, Count: 1},
+			},
+		},
+	}
+
+	if !cov.IsCovered("/tmp/workspace/pkgA/main.go", 7) {
+		t.Errorf("expected pkgA/main.go line 7 to be covered")
+	}
+	if cov.IsCovered("/tmp/workspace/pkgB/main.go", 7) {
+		t.Errorf("pkgB/main.go line 7 must NOT collide with pkgA/main.go coverage")
+	}
+	if cov.IsCovered("main.go", 7) {
+		t.Errorf("bare filename main.go must NOT match package-qualified pkgA/main.go coverage")
+	}
+}
